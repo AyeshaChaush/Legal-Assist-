@@ -80,6 +80,20 @@ def _looks_like_subheading(line):
             and not t.endswith(END_PUNCT))
 
 
+def split_suspect(sections):
+    """Message if the split looks broken (one 'section' holds a big share of the whole text), else None."""
+    if len(sections) < 8:
+        return None
+    total = sum(len(s["text"]) for s in sections) or 1
+    big = max(sections, key=lambda s: len(s["text"]))
+    share = len(big["text"]) / total
+    if share > 0.30:
+        return (f"split looks wrong: section {big['number']} holds {share:.0%} of all the text "
+                "(the real section headings were probably not recognised, so the contents page or "
+                "footnotes were used instead)")
+    return None
+
+
 def _successors(num):
     m = re.fullmatch(r"(\d+)([A-Z]*)", num)
     n, suf = int(m.group(1)), m.group(2)
@@ -155,6 +169,9 @@ def split_sections(text):
         body_text = "\n".join(body)
         body_text = re.sub(rf"^\s*{re.escape(num)}\.(?:\s+|\s*[\u2014\u2013]\s*)", "", body_text, count=1)
         sections.append({"number": num, "title": _title_from(rest), "text": body_text})
+    suspect = split_suspect(sections)
+    if suspect:
+        warnings.append(suspect)
     return sections, warnings
 
 

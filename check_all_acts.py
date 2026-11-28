@@ -52,7 +52,10 @@ def find_pdf(act_id, pdf_dir=PDF_DIR):
     return None
 
 
-def verdict(result, n_pdf, n_json, n_warnings):
+def verdict(result, n_pdf, n_json, warnings):
+    n_warnings = len(warnings)
+    if any(w.startswith("split looks wrong") for w in warnings):
+        return "SPLIT FAILED"
     common = len(result["unchanged"]) + len(result["minor"]) + len(result["changed"]) + len(result["abridged"])
     if n_pdf == 0:
         return "SPLIT FAILED"
@@ -76,7 +79,7 @@ def check_one(act_id, json_path, pdf_path, reports_dir):
     out = reports_dir / f"{act_id}_{time.strftime('%Y%m%d_%H%M%S')}.md"
     out.write_text(report, encoding="utf-8")
     return {"pdf": len(sections), "json": len(stored), "warn": len(warnings), "result": result,
-            "verdict": verdict(result, len(sections), len(stored), len(warnings)), "report": out}
+            "verdict": verdict(result, len(sections), len(stored), warnings), "report": out}
 
 
 def main(argv=None):
@@ -115,6 +118,8 @@ def main(argv=None):
                  "the PDF has.  Chg = wording differs.")
     lines.append("NEEDS REBUILD = 10%+ of sections are short/changed.  REVIEW = 2-10%.  CHECK SPLIT = section counts do not "
                  "line up, so read that report first.")
+    lines.append("SPLIT FAILED = the PDF could not be split into sections properly, so the comparison is NOT valid "
+                 "(run diagnose_pdf.py for that Act).")
     text = "\n".join(lines)
     print("\n" + text)
     if rows:
