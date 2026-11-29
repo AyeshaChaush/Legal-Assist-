@@ -63,8 +63,23 @@ def diagnose(act_id, pdf_path, json_path, out_dir):
         w = _words(stored[n]["text"], 8)
         out += [f"--- where stored section {n} starts in the PDF text (first words: {' '.join(w)}) ---"]
         out += find_context(lines, w) + [""]
-    sections, warnings = cv.split_sections(text)
-    out += [f"--- what the splitter found: {len(sections)} sections; warnings: {len(warnings)} ---"] + [f"  {w}" for w in warnings[:5]]
+    sections, warnings, stats = cv.split_with_stats(text)
+    out += [f"--- what the splitter found: {len(sections)} sections; warnings: {len(warnings)} ---"]
+    out += [f"  {w}" for w in warnings[:5]]
+    out += [f"  pages: {stats['pages']}; footnote blocks removed from {stats['footnote_pages']} pages "
+            f"({stats['footnote_lines']} lines); margin-number blocks removed: {stats['marginal_blocks']}",
+            f"  numbered lines seen: {stats['numbered_lines']}; clear headings used: {stats['strong']}; "
+            f"bare numbered lines used: {stats['weak']}"]
+    if sections:
+        out += ["  first sections: " + "; ".join(f"{s['number']} {s['title'][:30]}" for s in sections[:6]),
+                "  last sections:  " + "; ".join(f"{s['number']} {s['title'][:30]}" for s in sections[-4:])]
+        have = {s["number"] for s in sections}
+        top = max(int(re.match(r"\d+", s["number"]).group()) for s in sections)
+        gaps = [str(n) for n in range(1, top + 1) if str(n) not in have]
+        out += [f"  plain numbers missing between 1 and {top}: {len(gaps)}" + (f"  ({', '.join(gaps[:30])}{' ...' if len(gaps) > 30 else ''})" if gaps else "")]
+        total = sum(len(s["text"]) for s in sections) or 1
+        big = sorted(sections, key=lambda s: -len(s["text"]))[:3]
+        out += ["  largest sections: " + "; ".join(f"{s['number']} ({len(s['text']) / total:.0%})" for s in big)]
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"{act_id}.txt"
     path.write_text("\n".join(out), encoding="utf-8")

@@ -35,17 +35,41 @@ from pathlib import Path
 CONFIG_PATH = Path("law_sources.json")
 UPDATES_DIR = Path("data/law_updates")
 
-# "12. Title.-Text"  or  "255.-Title.-Text" (some Acts print no space after the number)
-HEAD_RE = re.compile(r"^\s*(\d{1,3}[A-Z]{0,2})\.(?:\s+|\s*[\u2014\u2013]\s*)(\S.*)$")
+# "12. Title.-Text"  or  "255.-Title.-Text" (some Acts print no space after the number).
+# A heading may start with an amendment marker such as  7*[5.  or  1[10.
+LEAD_MARK = r"(?:\d{1,2}\*{0,4}\s*\[\s*|\[\s*)*"
+DASH = r"(?:[\u2014\u2013]|--)"
+HEAD_RE = re.compile(r"^\s*" + LEAD_MARK + r"(\d{1,3}[A-Z]{0,2})\.(?:\s+|\s*" + DASH + r"\s*)(\S.*)$")
+# "Title.--Text", "Title.-\u2013Text", "Title.-Text": the dash right after the title's full stop is what
+# separates a real section heading from a contents-page line or a footnote.
+TITLE_DASH_RE = re.compile(r"^(?P<title>.{1,300}?[.\]])\s*(?:[\u2014\u2013]|--|-(?=\S))")
+OMITTED_RE = re.compile(r"^\[\s*(?:Omitted|Repealed|Rep\.)", re.I)
 PAGE_NUM_RE = re.compile(r"^\s*\d{1,3}\s*$")
 # what follows the LAST section: schedules, statement of objects, memoranda
 SCHEDULE_RE = re.compile(
     r"^\s*THE\s+(FIRST\s+)?SCHEDULE\b|^\s*SCHEDULE\b|STATEMENT OF OBJECTS|^\s*FINANCIAL MEMORANDUM")
-CHAPTER_RE = re.compile(r"^\s*(CHAPTER|PART)\s+[IVXLC]+\b")       # chapter / part banners
+CHAPTER_RE = re.compile(r"^\s*(CHAPTER|PART)\s+[IVXLC]+[A-Z]{0,2}\b")   # chapter / part banners (also "VA", "XXA")
 SUBHEAD_RE = re.compile(r"^\s*Of\s+\S[^.]{0,100}$")               # e.g. "Of theft" (no full stop)
 END_PUNCT = tuple(".;:,)\u2014-\"'\u201d\u2019]")
 LEADING_NUM_RE = re.compile(r"^\s*\d{1,3}[A-Z]{0,2}\.\s*")
-MAX_SKIP = 3            # tolerate up to this many missing numbers in a row (reported as warnings)
+# Amendment footnote markers printed inside the text:  4*[...]   1[   2***   6* * * * *
+MARKER_RE = re.compile(r"(?<!\d)\d{1,2}(?:\s*\*(?:\s*\*)*\s*\[?|\[)")
+# a long ruled line that introduces the footnotes at the bottom of a page
+SEPARATOR_RE = re.compile(r"^\s*[-_\u2013\u2014=]{30,}\s*$")
+# a footnote entry:  "2. Ins. by s. 8, ibid. (w.e.f. 27-10-2009)."
+FN_START_RE = re.compile(r"^\s*(\d{1,3})\.\s+\S")
+FN_SIGNAL_RE = re.compile(
+    r"\b(?:Ins|Subs|[Rr]ep|Added|[Oo]mitted|ibid|Notifn|Gazette|vide|Substituted|Inserted|Repealed|"
+    r"Renumbered|Re-numbered)\b|w\.e\.f|\bSch\.|\bAct\s+\d+\s+of\s+\d{4}|\bss?\.\s*\d|"
+    r"Adaptation of Laws|Order,?\s+19\d\d")
+# footnotes that open with a phrase instead of "Ins." / "Subs.":  "6. The words and figures ... omitted by ..."
+FN_LEAD_RE = re.compile(
+    r"^\s*\d{1,2}\.\s+(?:The\s+(?:words?|figures?|brackets?|letters?|punctuation|sub-sections?|sections?|clauses?|"
+    r"provisos?|marginal|expressions?|entr(?:y|ies)|heading)|Clauses?|Sub-sections?|Sub-clauses?|Proviso|Sections?|"
+    r"Explanation|Paragraphs?|Entr(?:y|ies)|Rules?|Articles?)\b")
+MAX_SKIP = 3            # a plain (contents-style) line may skip up to this many numbers
+MAX_SKIP_STRONG = 200   # a clear "N. Title.--Text" heading may skip more (sections not printed at all)
+STRONG_W, WEAK_W = 3, 1  # how much a clear heading / a bare numbered line counts when choosing the best sequence
 
 
 # ---------------------------------------------------------------- PDF -> text
@@ -60,6 +84,9 @@ def _keep_horizontal(obj):
     return abs(b) <= 0.05 * max(abs(a), 1e-9)
 
 
+PAGE_BREAK = "\n\f\n"      # marks where one PDF page ends (footnotes live at the bottom of a page)
+
+
 def extract_text(pdf_path):
     import pdfplumber
     pages = []
@@ -70,7 +97,7 @@ def extract_text(pdf_path):
             except Exception:                       # fall back to plain extraction
                 text = page.extract_text()
             pages.append(text or "")
-    return "\n".join(pages)
+    return PAGE_BREAK.join(pages)
 
 
 # ---------------------------------------------------------------- splitting
@@ -78,6 +105,13 @@ def _looks_like_subheading(line):
     t = line.strip()
     return (0 < len(t) <= 110 and t[0].isalpha() and t[0].isupper()
             and not t.endswith(END_PUNCT))
+
+
+def _is_banner(line):
+    """An ALL-CAPS chapter-title line such as 'HINDU MARRIAGES' (no digits, no sentence)."""
+    t = line.strip()
+    return (3 <= len(t) <= 110 and t == t.upper() and sum(c.isalpha() for c in t) >= 3
+            and not any(c.isdigit() for c in t) and not t.endswith((".", ";", ":", ",")))
 
 
 def split_suspect(sections):
@@ -94,64 +128,205 @@ def split_suspect(sections):
     return None
 
 
-def _successors(num):
+def _num_key(num):
     m = re.fullmatch(r"(\d+)([A-Z]*)", num)
-    n, suf = int(m.group(1)), m.group(2)
-    out = {str(n + k) for k in range(1, MAX_SKIP + 1)}
-    if not suf:
-        out.add(f"{n}A")
-    elif suf[-1] != "Z":
-        out.add(f"{n}{suf[:-1]}{chr(ord(suf[-1]) + 1)}")
-    return out
+    return int(m.group(1)), m.group(2)
 
 
 def _title_from(rest):
-    return re.split(r"\s*\.?\s*[—–]\s*", rest, maxsplit=1)[0].strip(" .")
+    return re.split(r"\s*\.?\s*(?:[\u2014\u2013]|--)\s*", rest, maxsplit=1)[0].strip(" .")
 
 
-def split_sections(text):
+def _clean_title(t):
+    return MARKER_RE.sub("", t).strip(" .[]")
+
+
+def clean_markers(text):
+    """Removes amendment footnote markers (4*[ 1[ 2*** 6* * * * *) and tidies the spaces they leave."""
+    text = MARKER_RE.sub("", text)
+    return re.sub(r"[ \t]{2,}", " ", text)
+
+
+# ---- footnotes -------------------------------------------------------------------
+def _footnote_block_start(lines):
     """
-    Returns (sections, warnings). Each section: {"number", "title", "text"}.
-    The Arrangement of Sections (table of contents) is skipped: the body is taken
-    to start at the second line that begins "1. ". Section headings are then
-    accepted only in sequence (n+1, n+2, ...), which stops numbered lines inside
-    a section from being mistaken for headings.
+    Index where a block of footnotes begins at the bottom of `lines` (one page), else None.
+    A footnote block is a run of entries numbered 1, 2, 3 ... that runs to the end of the page, where
+    EVERY entry reads like an amendment note ("Ins. by", "Subs. by", "w.e.f." ...) and none of the
+    lines is a real section heading (so a page that happens to end with sections 3, 4, 5 is safe).
     """
-    lines = [ln for ln in text.splitlines() if not PAGE_NUM_RE.match(ln)]
-    heads = []
+    starts = [(k, int(FN_START_RE.match(ln).group(1))) for k, ln in enumerate(lines) if FN_START_RE.match(ln)]
+    for pos, (k, _first) in enumerate(starts):
+        nums = [n for _, n in starts[pos:]]
+        if not all(0 < b - a <= 2 for a, b in zip(nums, nums[1:])):
+            continue
+        ok = True
+        for q in range(pos, len(starts)):
+            kq = starts[q][0]
+            nxt = starts[q + 1][0] if q + 1 < len(starts) else len(lines)
+            entry = " ".join(lines[kq:min(nxt, kq + 2)])      # the note itself and, at most, one wrapped line
+            if not (FN_SIGNAL_RE.search(entry) or FN_LEAD_RE.match(lines[kq])):
+                ok = False
+                break
+        if not ok:
+            continue
+        for ln in lines[k:]:
+            hm = HEAD_RE.match(ln)
+            if (hm and TITLE_DASH_RE.match(hm.group(2))) or CHAPTER_RE.match(ln):
+                ok = False
+                break
+        if ok:
+            return k
+    return None
+
+
+def _page_lines(page_text, stats, cut_footnotes):
+    """Lines of one page: page numbers and the footnote block at the bottom are removed."""
+    lines = [ln.strip() for ln in page_text.splitlines()]
+    lines = [ln for ln in lines if ln and not PAGE_NUM_RE.match(ln)]
+    if cut_footnotes:
+        cut = next((k for k, ln in enumerate(lines) if SEPARATOR_RE.match(ln)), None)
+        if cut is None:
+            cut = _footnote_block_start(lines)
+        if cut is not None:
+            stats["footnote_pages"] += 1
+            stats["footnote_lines"] += len(lines) - cut
+            lines = lines[:cut]
+    return lines
+
+
+# ---- headings --------------------------------------------------------------------
+def _probe(lines, i, rest):
+    """
+    Is the numbered line `i` a real section heading ("strong": a title, a full stop, then a dash and
+    the text), as opposed to a contents-page line, a list entry or a footnote? A long title may wrap
+    onto the next one to three lines, so those are joined before looking for the dash.
+    Returns (strong, title).
+    """
+    if OMITTED_RE.match(rest):
+        m = TITLE_DASH_RE.match(rest)
+        return True, _clean_title(m.group("title") if m else rest[:60])
+    text = rest
+    for extra in range(0, 4):
+        if extra:
+            j = i + extra
+            if j >= len(lines) or HEAD_RE.match(lines[j]) or CHAPTER_RE.match(lines[j]):
+                break
+            text = text + " " + lines[j]
+        m = TITLE_DASH_RE.match(text)
+        if m:
+            return True, _clean_title(m.group("title"))
+    return False, _clean_title(_title_from(rest))
+
+
+def _candidates(lines):
+    out = []
     for i, ln in enumerate(lines):
         m = HEAD_RE.match(ln)
         if m:
-            heads.append((i, m.group(1), m.group(2)))
+            strong, title = _probe(lines, i, m.group(2))
+            out.append({"i": i, "num": m.group(1), "rest": m.group(2), "strong": strong, "title": title})
+    return out
 
-    ones = [h for h in heads if h[1] == "1"]
-    if not ones:
-        return [], ["no section 1 heading found; is this an Act PDF?"]
-    start_line = (ones[1] if len(ones) > 1 else ones[0])[0]
 
-    accepted, warnings, cur = [], [], None
-    for i, num, rest in heads:
-        if i < start_line:
-            continue
-        if cur is None:
-            ok = num == "1"
+def _best_chain(cands):
+    """
+    Picks the best run of headings 1, 2, 3, 3A, 4 ... out of every numbered line in the document.
+    A clear heading counts more than a bare numbered line, so the real body beats the contents page,
+    a list of amending Acts, numbered sub-items and footnotes, whatever order they come in.
+    """
+    by_int, score, prev = {}, [], []
+    for j, c in enumerate(cands):
+        n, suf = _num_key(c["num"])
+        w = STRONG_W if c["strong"] else WEAK_W
+        reach = MAX_SKIP_STRONG if c["strong"] else MAX_SKIP
+        best_p = None
+        for d in range(0, reach + 1):
+            if n - d < 1:
+                break
+            if d > 0 and suf:                      # a new whole number is never lettered (7A comes after 7)
+                continue
+            for p in by_int.get(n - d, ()):
+                if d == 0 and not suf > _num_key(cands[p]["num"])[1]:
+                    continue                       # same number: only a later letter may follow (3 -> 3A -> 3B)
+                if best_p is None or (score[p], p) > (score[best_p], best_p):
+                    best_p = p
+        if best_p is not None:
+            score.append(score[best_p] + w)
+            prev.append(best_p)
+        elif c["num"] == "1" or (c["strong"] and not suf and n <= 3):
+            score.append(w)
+            prev.append(None)
         else:
-            ok = num in _successors(cur)
-        if not ok:
-            continue
-        if cur is not None:
-            cur_n = re.match(r"\d+", cur).group()
+            score.append(None)
+            prev.append(None)
+        if score[j] is not None:
+            by_int.setdefault(n, []).append(j)
+    ok = [j for j in range(len(cands)) if score[j] is not None]
+    if not ok:
+        return []
+    j = max(ok, key=lambda x: (score[x], x))
+    chain = []
+    while j is not None:
+        chain.append(cands[j])
+        j = prev[j]
+    return chain[::-1]
+
+
+def _marginal_start(lines, i, end, num):
+    """
+    Some Acts print the section number on a line of its own, then the margin title, then the heading:
+        2.
+        Punishment of offences committed within India.
+        2. Punishment of offences committed within India.--Every person ...
+    Those lines belong to the NEXT section. Returns the index of the lone number line, else None.
+    """
+    rx = re.compile(r"^\s*" + re.escape(num) + r"\.\s*$")
+    for t in range(end - 1, max(i, end - 6), -1):
+        if rx.match(lines[t]):
+            return t
+    return None
+
+
+def split_with_stats(text):
+    """Returns (sections, warnings, stats). Each section: {"number", "title", "text"}."""
+    stats = {"pages": 0, "footnote_pages": 0, "footnote_lines": 0, "marginal_blocks": 0,
+             "numbered_lines": 0, "strong": 0, "weak": 0}
+    pages = text.split("\f")
+    stats["pages"] = len(pages)
+    lines = []
+    for pg in pages:
+        lines.extend(_page_lines(pg, stats, cut_footnotes=len(pages) > 1))
+    cands = _candidates(lines)
+    stats["numbered_lines"] = len(cands)
+    heads = _best_chain(cands)
+    if not heads:
+        return [], ["no section 1 heading found; is this an Act PDF?"], stats
+    stats["strong"] = sum(1 for h in heads if h["strong"])
+    stats["weak"] = len(heads) - stats["strong"]
+
+    warnings, sections = [], []
+    prev_num = None
+    for k, h in enumerate(heads):
+        num, i = h["num"], h["i"]
+        if prev_num is None:
+            if num != "1":
+                warnings.append(f"section 1 heading not found; the first heading found is section {num}")
+        else:
+            cur_n = re.match(r"\d+", prev_num).group()
             expected = str(int(cur_n) + 1)
             if num != expected and not re.fullmatch(cur_n + r"[A-Z]+", num):
-                warnings.append(f"jumped from section {cur} to {num}; check for a missed heading")
-        accepted.append((i, num, rest))
-        cur = num
+                warnings.append(f"jumped from section {prev_num} to {num}; check for a missed heading")
+        prev_num = num
 
-    sections = []
-    for k, (i, num, rest) in enumerate(accepted):
-        end = accepted[k + 1][0] if k + 1 < len(accepted) else len(lines)
+        end = heads[k + 1]["i"] if k + 1 < len(heads) else len(lines)
+        if k + 1 < len(heads):
+            t = _marginal_start(lines, i, end, heads[k + 1]["num"])
+            if t is not None:
+                end = t
+                stats["marginal_blocks"] += 1
         body = lines[i:end]
-        if k + 1 == len(accepted):          # last section: stop at schedules / statement of objects
+        if k + 1 == len(heads):             # last section: stop at schedules / statement of objects
             for j, ln in enumerate(body):
                 if j > 0 and SCHEDULE_RE.search(ln):
                     body = body[:j]
@@ -160,18 +335,31 @@ def split_sections(text):
             if j > 0 and CHAPTER_RE.match(ln):
                 body = body[:j]
                 break
-        while len(body) > 1 and SUBHEAD_RE.match(body[-1]):   # trailing "Of theft"-style headings
-            body.pop()
+        while len(body) > 1 and (SUBHEAD_RE.match(body[-1]) or _is_banner(body[-1])):
+            body.pop()                      # trailing "Of theft" / "HINDU MARRIAGES"-style headings
         # trailing unpunctuated heading line, e.g. "Judgments of Courts when relevant"
         while (len(body) > 1 and _looks_like_subheading(body[-1])
                and body[-2].rstrip().endswith((".", ":", ";"))):
             body.pop()
         body_text = "\n".join(body)
-        body_text = re.sub(rf"^\s*{re.escape(num)}\.(?:\s+|\s*[\u2014\u2013]\s*)", "", body_text, count=1)
-        sections.append({"number": num, "title": _title_from(rest), "text": body_text})
+        prefix = re.compile(r"^\s*" + LEAD_MARK + re.escape(num) + r"\.(?:\s+|\s*" + DASH + r"\s*)")
+        body_text = clean_markers(prefix.sub("", body_text, count=1))
+        sections.append({"number": num, "title": h["title"], "text": body_text})
     suspect = split_suspect(sections)
     if suspect:
         warnings.append(suspect)
+    return sections, warnings, stats
+
+
+def split_sections(text):
+    """
+    Returns (sections, warnings). Each section: {"number", "title", "text"}.
+    Finds the best run of headings 1, 2, 3, 3A ... in the whole text (so contents pages, lists of
+    amending Acts, numbered sub-items and footnotes are not mistaken for sections), drops page
+    numbers, the footnote block at the bottom of each page, margin notes and chapter banners, and
+    removes amendment markers such as 4*[ and 1[ from the text.
+    """
+    sections, warnings, _ = split_with_stats(text)
     return sections, warnings
 
 
@@ -199,7 +387,7 @@ def load_stored(json_path):
 
 # ---------------------------------------------------------------- comparing
 def _norm(s):
-    return re.sub(r"[^a-z0-9]", "", s.lower().replace("­", ""))
+    return re.sub(r"[^a-z0-9]", "", MARKER_RE.sub("", s).lower().replace("\u00ad", ""))
 
 
 def similarity_detail(stored_row, pdf_row):

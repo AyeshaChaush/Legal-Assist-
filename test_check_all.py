@@ -44,6 +44,20 @@ try:
     with contextlib.redirect_stdout(only):
         ca.main(["--only", "AAA_2001", "--pdf-dir", str(pdfs), "--json-dir", str(jsons), "--reports-dir", str(reports)])
     assert "BBB_2002" not in only.getvalue().split("Summary saved")[0]
+    # regression acts are read from the baseline folder, and only when asked for
+    base = tmp / "baseline"; base.mkdir()
+    make_act(base / "RRR_2010.pdf")
+    (jsons / "r.json").write_text(json.dumps(full), encoding="utf-8")
+    ca.REGRESSION_ACTS = [("RRR_2010", "r.json", "Regression Act")]
+    quiet = io.StringIO()
+    with contextlib.redirect_stdout(quiet):
+        ca.main(["--pdf-dir", str(pdfs), "--json-dir", str(jsons), "--reports-dir", str(reports)])
+    assert "RRR_2010" not in quiet.getvalue()
+    withreg = io.StringIO()
+    with contextlib.redirect_stdout(withreg):
+        ca.main(["--with-regression", "--baseline-dir", str(base), "--pdf-dir", str(pdfs), "--json-dir", str(jsons), "--reports-dir", str(reports)])
+    rr = [l for l in withreg.getvalue().splitlines() if l.startswith("RRR_2010")][0]
+    assert rr.rstrip().endswith("OK"), withreg.getvalue()
     assert ca.find_pdf("aaa_2001", pdfs).name == "AAA_2001_official.pdf" and ca.find_pdf("ZZZ", pdfs) is None
 finally:
     shutil.rmtree(tmp, ignore_errors=True)

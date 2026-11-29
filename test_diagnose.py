@@ -44,6 +44,8 @@ try:
     sec5 = txt.split("where stored section 5 starts")[1].split("---")[1]
     assert "5.(1) The court may do thing number 5" in sec5 and "number 2" not in sec5, sec5
     assert "split looks wrong" in txt
+    assert "footnote blocks removed from 0 pages" in txt and "numbered lines seen: 10" in txt, txt[-700:]
+    assert "largest sections: 10 (" in txt and "plain numbers missing between 1 and 10: 0" in txt, txt[-700:]
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 print("ALL DIAGNOSE TESTS PASSED")

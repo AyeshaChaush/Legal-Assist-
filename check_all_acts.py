@@ -7,6 +7,7 @@ for example  IPC_1860.pdf  or  IPC_1860_indiacode.pdf. Acts whose PDF is not the
 
 Run:   python check_all_acts.py
        python check_all_acts.py --only IPC_1860 CrPC_1973
+       python check_all_acts.py --with-regression      (also re-checks BNS, BNSS and BSA from the baseline PDFs)
 Reports: data\\law_updates\\reports\\<ID>_<time>.md  and  ALL_ACTS_<time>.md
 """
 import re
@@ -40,6 +41,15 @@ ACTS = [
 ]
 # Not included on purpose: BNS, BNSS, BSA (already checked) and the Constitution (Articles/Parts/Schedules
 # need special handling; we will do it separately).
+
+# Acts that already worked, kept as a safety net: `--with-regression` re-runs them from the baseline PDFs that
+# check_law_updates.py saved in data\\law_updates\\baseline, to prove a splitter change did not break them.
+BASELINE_DIR = Path("data") / "law_updates" / "baseline"
+REGRESSION_ACTS = [
+    ("BNS_2023", "BNS_2023_structured.json", "Bharatiya Nyaya Sanhita, 2023"),
+    ("BNSS_2023", "BNSS_2023_structured.json", "Bharatiya Nagarik Suraksha Sanhita, 2023"),
+    ("BSA_2023", "BSA_2023.json", "Bharatiya Sakshya Adhiniyam, 2023"),
+]
 
 
 def find_pdf(act_id, pdf_dir=PDF_DIR):
@@ -88,15 +98,21 @@ def main(argv=None):
     ap.add_argument("--pdf-dir", default=str(PDF_DIR))
     ap.add_argument("--json-dir", default=str(CLEANED_DIR))
     ap.add_argument("--reports-dir", default=str(Path(cv.UPDATES_DIR) / "reports"))
+    ap.add_argument("--with-regression", action="store_true",
+                    help="also re-check BNS, BNSS and BSA using the baseline PDFs")
+    ap.add_argument("--baseline-dir", default=str(BASELINE_DIR))
     a = ap.parse_args(argv)
 
     rows, lines = [], []
     header = f"{'Id':<11}{'Act':<38}{'PDF/JSON':>10}{'Same':>6}{'Minor':>6}{'Short':>6}{'Chg':>5}  Verdict"
     lines += [header, "-" * len(header)]
-    for act_id, fname, name in ACTS:
+    todo = [(i, f, n, a.pdf_dir) for i, f, n in ACTS]
+    if a.with_regression or (a.only and any(o in {r[0] for r in REGRESSION_ACTS} for o in a.only)):
+        todo += [(i, f, n, a.baseline_dir) for i, f, n in REGRESSION_ACTS]
+    for act_id, fname, name, pdf_dir in todo:
         if a.only and act_id not in a.only:
             continue
-        pdf = find_pdf(act_id, a.pdf_dir)
+        pdf = find_pdf(act_id, pdf_dir)
         jp = Path(a.json_dir) / fname
         if not jp.is_file():
             lines.append(f"{act_id:<11}{name[:36]:<38}{'':>10}{'':>23}  JSON NOT FOUND ({fname})")
