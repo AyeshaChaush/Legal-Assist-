@@ -40,10 +40,12 @@ ROWS = [
     (BNSS, "21", "Courts by which offences are triable", [0, 0, 0.2, 0]),
     (ICA, "19A", "Power to set aside contract induced by undue influence", [0, 0, 0, 1]),
     (ICA, "19", "Voidability of agreements without free consent", [0, 0, 0, 0.9]),
+    (ICA, "239", "'Partnership' defined", [0, 0, 0, 0.95]),
     (IPC, "420", "Cheating and dishonestly inducing delivery of property", [0, 0, 0, 0.5]),
     (CRPC, "420", "Order on application by a purchaser", [0, 0, 0.1, 0]),
 ]
-CHUNKS = [{"act_name": a, "number": n, "title": t, "text": f"{a} s.{n} {t}", "jurisdiction": "Central",
+TEXT = {(ICA, "239"): "Rep. by s. 73 and the Second Schedule, ibid."}
+CHUNKS = [{"act_name": a, "number": n, "title": t, "text": TEXT.get((a, n), f"{a} s.{n} {t}"), "jurisdiction": "Central",
            "chunk_type": "statute"} for a, n, t, _ in ROWS]
 # a court judgment whose id happens to be "18" must never be treated as section 18
 CHUNKS.append({"act_name": "A v B", "number": "18", "title": "case", "text": "judgment text", "jurisdiction": "Central",
@@ -141,4 +143,18 @@ assert q.find_named_acts("what is section 420", CHUNKS) == set()
 # 11) the prompt tells the model to cite the Act name exactly as in the source header
 pr = q.build_prompt("what does section 420 say", [CHUNKS[-2]])
 assert "EXACTLY as it is written in the source header" in pr and CHUNKS[-2]["act_name"] in pr
+# 12) repeal notes never fill an answer slot in a normal search or an overview, but can still be asked for by number
+r = q.retrieve("explain undue influence in a contract", idx, CHUNKS, model)
+assert (ICA, "19A") in names(r) and (ICA, "239") not in names(r), names(r)
+r = q.retrieve("what does section 239 of the Indian Contract Act say", idx, CHUNKS, model)
+assert names(r)[0] == (ICA, "239") and r[0]["match_type"] == "exact_number", names(r)
+r = q.retrieve("explain the Indian Contract Act", idx, CHUNKS, model)
+assert r and all(c["match_type"] == "act_overview" for c in r) and (ICA, "239") not in names(r), names(r)
+for text, expect in (("Rep. by s. 65, ibid.", True), ("[Omitted.]", True), ("[Repealed]", True), ("90. [Delivery how made.] Rep. by s. 65,ibid.", True),
+                     ("Omitted by Act 53 of 1952, s. 16 (w.e.f. 14-2-1956).", True),
+                     ("The Freedom of Information Act, 2002 is hereby repealed.", False),
+                     ("Whoever commits theft shall be punished.", False), ("x" * 500 + " Rep. by", False)):
+    assert q.is_repealed_placeholder({"text": text, "chunk_type": "statute"}) is expect, text
+assert q.is_repealed_placeholder({"text": "Rep. by s. 1", "chunk_type": "judgment"}) is False
+assert q.is_repealed_placeholder({"text": "Section 6 (Guardianship in marriage) was omitted by Act 68 of 1976. No operative text currently exists under this section.", "chunk_type": "statute"})
 print("ALL QUERY TESTS PASSED")

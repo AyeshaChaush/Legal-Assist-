@@ -127,6 +127,20 @@ def load_everything():
 import re
 
 
+# A stored row that is only a repeal note ("Rep. by s. 65, ibid.", "[Omitted.]", "[Repealed]") is not law that can
+# answer a question. It stays in the index (so "section 239 of the Contract Act" can say it was repealed) but it must
+# never fill one of the few answer slots in a normal search.
+PLACEHOLDER_RE = re.compile(
+    r"^\s*(?:\d+[A-Za-z]{0,2}\.\s*)?(?:\[[^\]]{0,250}\]\.?\s*)?[\[(]?\s*(?:Rep\.|Repealed|Omitted|Rep\s+by)", re.I)
+
+
+def is_repealed_placeholder(chunk):
+    if chunk.get("chunk_type") == "judgment":
+        return False
+    text = (chunk.get("text") or "").strip()
+    return len(text) < 400 and (bool(PLACEHOLDER_RE.match(text)) or "no operative text" in text.lower())
+
+
 SECTION_REF = re.compile(r"\b(section|sec\.?|article|art\.?)\s+(\d+[A-Za-z]{0,2})\b", re.IGNORECASE)
 MAX_EXACT_WHEN_ACT_NOT_NAMED = 3   # several Acts share a section number: keep only the closest few in meaning
 
@@ -221,7 +235,7 @@ def detect_act_overview(question, chunks):
 def act_overview_retrieve(question, act_names, index, chunks, embed_model, jurisdiction_filter=None):
     allowed = set()
     for i, c in enumerate(chunks):
-        if c["act_name"] not in act_names or c.get("chunk_type") == "judgment":
+        if c["act_name"] not in act_names or c.get("chunk_type") == "judgment" or is_repealed_placeholder(c):
             continue
         if jurisdiction_filter and c.get("jurisdiction", "Central") not in ("Central", jurisdiction_filter):
             continue
@@ -300,7 +314,7 @@ def retrieve(question, index, chunks, embed_model, top_k=TOP_K, jurisdiction_fil
 
     # Over-fetch candidates when a jurisdiction filter is active, since some
     # will be filtered out after the search.
-    search_k = top_k * 4 if jurisdiction_filter else top_k
+    search_k = top_k * 4
     distances, indices = index.search(query_vector, search_k)
 
     semantic_results = []
@@ -310,6 +324,8 @@ def retrieve(question, index, chunks, embed_model, top_k=TOP_K, jurisdiction_fil
         if dist > DISTANCE_THRESHOLD:
             continue
         chunk = chunks[idx]
+        if is_repealed_placeholder(chunk):
+            continue  # a repeal note cannot answer a question
         if jurisdiction_filter and chunk.get("jurisdiction", "Central") not in ("Central", jurisdiction_filter):
             continue  # skip chunks from a different state
         semantic_results.append({**chunk, "distance": float(dist), "match_type": "semantic"})
