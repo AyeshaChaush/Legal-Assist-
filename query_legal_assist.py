@@ -127,35 +127,53 @@ def load_everything():
 import re
 
 
+SECTION_REF = re.compile(r"\b(section|sec\.?|article|art\.?)\s+(\d+[A-Za-z]{0,2})\b", re.IGNORECASE)
+MAX_EXACT_WHEN_ACT_NOT_NAMED = 3   # several Acts share a section number: keep only the closest few in meaning
+
+
+def _exact_indices(question, chunks):
+    """
+    Positions of the statute chunks whose section/article number the question names
+    (for example 'section 420', 'Article 21', 'section 19a'). Court judgments are never matched,
+    and 'article N' only matches the Constitution.
+    """
+    wanted = []
+    for m in SECTION_REF.finditer(question):
+        item = (m.group(1).lower().startswith("art"), m.group(2).upper())
+        if item not in wanted:
+            wanted.append(item)
+    wanted = wanted[:3]
+    if not wanted:
+        return []
+    found = []
+    for i, c in enumerate(chunks):
+        if c.get("chunk_type") == "judgment":
+            continue
+        num = str(c.get("number", "")).strip().rstrip(".").upper()
+        for is_article, target in wanted:
+            if num == target and (not is_article or "constitution" in str(c.get("act_name", "")).lower()):
+                found.append(i)
+                break
+    return found
+
+
 def exact_section_lookup(question, chunks):
     """
     Detects a specific section/article number mentioned in the question
-    (e.g., 'Section 420', 'Article 21') and returns any chunk that matches
-    it exactly. This catches cases where semantic search misses an exact
-    numeric identifier that doesn't carry strong semantic meaning.
+    (e.g., 'Section 420', 'Article 21') and returns the chunks that match it exactly.
+    retrieve() narrows these down to the Act the question names (see find_named_acts).
     """
-    match = re.search(r'\b(?:section|article)\s+(\d+[A-Za-z]?)\b', question, re.IGNORECASE)
-    if not match:
-        return []
-
-    target_number = match.group(1)
-    exact_matches = [c for c in chunks if c.get("number") == target_number]
-    return [{**c, "distance": 0.0, "match_type": "exact_number"} for c in exact_matches]
+    return [{**chunks[i], "distance": 0.0, "match_type": "exact_number"} for i in _exact_indices(question, chunks)]
 
 
-def detect_act_overview(question, chunks):
-    """
-    Returns a set of Act names if the question is a plain request to explain/summarise
-    a whole Act (e.g. "explain IT act", "what is the women rights act"), else None.
-    Specific questions ("what does the IT Act say about hacking?") are NOT treated as
-    overviews and use normal retrieval.
-    """
+def _normalise_question(question):
     q = re.sub(r"[^a-z0-9 ]", " ", question.lower())
-    q = " ".join(q.split())
+    return " ".join(q.split())
 
+
+def _act_candidates(chunks):
+    """(phrase, set of Act names) pairs: manual aliases first, then the real Act names."""
     statute_names = {c["act_name"] for c in chunks if c.get("chunk_type") != "judgment"}
-
-    # candidate (phrase, matcher) pairs: manual aliases first, then real Act names
     candidates = []
     for alias in sorted(ACT_ALIASES, key=len, reverse=True):
         key = ACT_ALIASES[alias]
@@ -166,15 +184,36 @@ def detect_act_overview(question, chunks):
         short = re.sub(r",?\s*\d{4}$", "", name.lower())
         short = " ".join(re.sub(r"[^a-z0-9 ]", " ", short).split())
         candidates.append((short, {name}))
+    return candidates
 
-    for phrase, names in candidates:
+
+def find_named_acts(question, chunks):
+    """Names of the Acts the question mentions anywhere, by alias ('RTI', 'POCSO', 'IT Act') or by real name."""
+    q = _normalise_question(question)
+    named = set()
+    for phrase, names in _act_candidates(chunks):
+        if re.search(rf"\b{re.escape(phrase)}\b", q):
+            named |= names
+    return named
+
+
+def detect_act_overview(question, chunks):
+    """
+    Returns a set of Act names if the question is a plain request to explain/summarise
+    a whole Act (e.g. "explain IT act", "what is the women rights act"), else None.
+    Specific questions ("what does the IT Act say about hacking?") are NOT treated as
+    overviews and use normal retrieval.
+    """
+    q = _normalise_question(question)
+
+    for phrase, names in _act_candidates(chunks):
         m = re.search(rf"\b{re.escape(phrase)}\b", q)
         if not m:
             continue
         rest = (q[:m.start()] + " " + q[m.end():]).split()
         intent = OVERVIEW_INTENT.match(q)
         leftover = [w for w in rest if w not in OVERVIEW_FILLER and not (intent and w in intent.group(0).split())]
-        if not leftover:
+        if (intent or not leftover) and not leftover:
             return names
     return None
 
@@ -234,7 +273,21 @@ def retrieve(question, index, chunks, embed_model, top_k=TOP_K, jurisdiction_fil
     # First, check for an exact section/article number match (always honored,
     # regardless of jurisdiction filter -- if the user named a specific section,
     # give it to them).
-    exact = exact_section_lookup(question, chunks)
+    query_vector = embed_model.encode([question], convert_to_numpy=True).astype("float32")
+    exact_idx = _exact_indices(question, chunks)
+    exact_dist = {}
+    if exact_idx:
+        named = find_named_acts(question, chunks)
+        if named:
+            # the user said WHICH Act ("section 18 of the RTI Act"): only that Act's section counts
+            exact_idx = [i for i in exact_idx if chunks[i]["act_name"] in named]
+        else:
+            # no Act named and several Acts share this number: keep the few closest in meaning to the
+            # question, so a random Act's section 18 cannot crowd out the real answer
+            for i in exact_idx:
+                exact_dist[i] = float(((index.reconstruct(i) - query_vector[0]) ** 2).sum())
+            exact_idx = sorted(exact_idx, key=lambda i: exact_dist[i])[:MAX_EXACT_WHEN_ACT_NOT_NAMED]
+    exact = [{**chunks[i], "distance": exact_dist.get(i, 0.0), "match_type": "exact_number"} for i in exact_idx]
 
     # "Explain the X Act": gather that Act's key sections instead of relying on one
     # similarity search, which scores poorly for broad questions with no specific topic.
@@ -245,11 +298,10 @@ def retrieve(question, index, chunks, embed_model, top_k=TOP_K, jurisdiction_fil
             if overview:
                 return overview
 
-    query_vector = embed_model.encode([question], convert_to_numpy=True)
     # Over-fetch candidates when a jurisdiction filter is active, since some
     # will be filtered out after the search.
     search_k = top_k * 4 if jurisdiction_filter else top_k
-    distances, indices = index.search(query_vector.astype("float32"), search_k)
+    distances, indices = index.search(query_vector, search_k)
 
     semantic_results = []
     for idx, dist in zip(indices[0], distances[0]):
