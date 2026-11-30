@@ -366,7 +366,11 @@ ANSWER STRUCTURE:
 - Then add supporting detail/citations if useful.
 
 RULES:
-- For statute sources, always cite the Act name and section number, like: (BSA 2023, Section 118)
+- For statute sources, always cite the Act name EXACTLY as it is written in the source header (never shorten
+  or abbreviate it) and the section number, like: (Bharatiya Sakshya Adhiniyam, 2023, Section 118). Different
+  Acts can share a section number, so never mix them up: Bharatiya Nyaya Sanhita, Bharatiya Nagarik Suraksha
+  Sanhita, Bharatiya Sakshya Adhiniyam, the Indian Penal Code and the Code of Criminal Procedure are five
+  different Acts.
 - For court judgment sources, cite the case name, like: (Case: [case name])
 - Be clear about the difference between what a statute says and how a court has
   interpreted or applied it in a specific case -- don't blend the two together

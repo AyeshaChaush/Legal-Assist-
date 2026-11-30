@@ -138,4 +138,7 @@ assert q.exact_section_lookup("no number here", CHUNKS) == []
 assert q.find_named_acts("section 18 of the RTI Act", CHUNKS) == {RTI}
 assert q.find_named_acts("POCSO section 9 and BNSS", CHUNKS) == {POCSO, BNSS}
 assert q.find_named_acts("what is section 420", CHUNKS) == set()
+# 11) the prompt tells the model to cite the Act name exactly as in the source header
+pr = q.build_prompt("what does section 420 say", [CHUNKS[-2]])
+assert "EXACTLY as it is written in the source header" in pr and CHUNKS[-2]["act_name"] in pr
 print("ALL QUERY TESTS PASSED")
