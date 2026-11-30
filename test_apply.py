@@ -115,6 +115,60 @@ try:
     ap.main(["--restore", str(backups[0])])
     assert snap() == original, "restore did not return the original files"
 
+    # 3b) a section that exists only in the PDF is ADDED (appended to the index), a schedule is kept, nothing else moves
+    lines2 = ["ARRANGEMENT OF SECTIONS", "1. Short title.", "2. Confession.", "2A. Extra rule.", "3. Other.", "",
+              "1. Short title.\u2014This Act is the Test Act, 2023.",
+              "2. Confession.\u2014(1) No confession shall be proved.",
+              "2A. Extra rule.\u2014An extra rule inserted later.",
+              "3. Other.\u2014Some words here."]
+    c2 = canvas.Canvas("t2.pdf", pagesize=A4); y = 800
+    for ln in lines2:
+        c2.drawString(40, y, ln); y -= 16
+    c2.save()
+    rows_sched = [dict(r) for r in old_rows]
+    rows_sched[2]["text"] = "3. Other.\u2014Some words here.\nTHE FIRST SCHEDULE\nForm of oath: I swear."
+    jp.write_text(json.dumps(rows_sched), encoding="utf-8")
+    build_db(RECIPE)
+    chs = pickle.load(open("data/vector_db/chunk_metadata.pkl", "rb"))
+    for c_ in chs:
+        if c_["act_name"] == ACT and c_["number"] == "3": c_["text"] = rows_sched[2]["text"]      # index matches the JSON
+    ix0 = faiss.read_index("data/vector_db/legal_index.faiss")
+    v0 = ix0.reconstruct_n(0, ix0.ntotal)
+    for k, c_ in enumerate(chs):
+        v0[k] = fake_embed([RECIPE(c_)])[0]
+    ixn = faiss.IndexFlatL2(D); ixn.add(np.ascontiguousarray(v0, dtype="float32"))
+    faiss.write_index(ixn, "data/vector_db/legal_index.faiss"); pickle.dump(chs, open("data/vector_db/chunk_metadata.pkl", "wb"))
+    before2 = pickle.load(open("data/vector_db/chunk_metadata.pkl", "rb")); n_before = len(before2)
+    args2 = ["--act", "T", "--pdf", "t2.pdf", "--json", str(jp)]
+    try:
+        ap.main(args2); raise AssertionError("numbering differs, should have stopped without --force")
+    except SystemExit as e:
+        assert "differ" in str(e), e
+    snap2 = snap()
+    ap.main(args2 + ["--force"])                                   # preview with --force changes nothing
+    assert snap() == snap2, "preview modified the app data"
+    ap.main(args2 + ["--force", "--apply"])
+    first_backup = sorted(Path("data/backups").iterdir())[-1]              # taken BEFORE the section was added
+    ix = faiss.read_index("data/vector_db/legal_index.faiss"); ch = pickle.load(open("data/vector_db/chunk_metadata.pkl", "rb"))
+    assert ix.ntotal == len(ch) == n_before + 1, (ix.ntotal, len(ch), n_before)
+    assert ch[:n_before][0] == before2[0] and ch[n_before - 1] == before2[-1]                     # old chunks stay where they were
+    assert ch[-1]["number"] == "2A" and ch[-1]["act_name"] == ACT and ch[-1]["chunk_type"] == "statute"
+    assert ch[-1]["title"] == "Extra rule" and "extra rule inserted later" in ch[-1]["text"], ch[-1]
+    assert "THE FIRST SCHEDULE" in [c_ for c_ in ch if c_["act_name"] == ACT and c_["number"] == "3"][0]["text"]
+    assert np.allclose(ix.reconstruct_n(0, ix.ntotal)[-1], fake_embed([RECIPE(ch[-1])])[0]), "added vector wrong"
+    saved = json.loads(jp.read_text(encoding="utf-8"))
+    assert [r["section_number"] for r in saved] == ["1", "2", "2A", "3"] and saved[2]["added_from_pdf"] is True
+    # running it again changes nothing more (2A is now indexed, so it is an existing section)
+    ap.main(args2 + ["--force", "--apply"])
+    ix = faiss.read_index("data/vector_db/legal_index.faiss"); ch2 = pickle.load(open("data/vector_db/chunk_metadata.pkl", "rb"))
+    assert ix.ntotal == n_before + 1 and len(ch2) == n_before + 1, "second run added the section again"
+    # restore brings the index back to its old size
+    ap.main(["--restore", str(first_backup)])
+    assert faiss.read_index("data/vector_db/legal_index.faiss").ntotal == n_before
+    jp.write_text(json.dumps(old_rows), encoding="utf-8")        # back to the original scenario
+    for b_ in list(Path("data/backups").iterdir())[1:]:
+        shutil.rmtree(b_)
+
     # 4) an index built with an unknown embedding recipe is refused and left alone
     build_db(lambda c: "zzz " + c["text"])
     bad = snap()

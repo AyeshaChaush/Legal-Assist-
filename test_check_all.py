@@ -59,6 +59,44 @@ try:
     rr = [l for l in withreg.getvalue().splitlines() if l.startswith("RRR_2010")][0]
     assert rr.rstrip().endswith("OK"), withreg.getvalue()
     assert ca.find_pdf("aaa_2001", pdfs).name == "AAA_2001_official.pdf" and ca.find_pdf("ZZZ", pdfs) is None
+    # an Act whose PDF is a different kind of document is never given a rebuild verdict
+    make_act(pdfs / "NCNC_2020.pdf")
+    (jsons / "n.json").write_text(json.dumps(short), encoding="utf-8")
+    ca.ACTS = [("NCNC_2020", "n.json", "Not comparable Act")]
+    ca.NOT_COMPARABLE = {"NCNC_2020": "the PDF is the original text"}
+    nc = io.StringIO()
+    with contextlib.redirect_stdout(nc):
+        ca.main(["--pdf-dir", str(pdfs), "--json-dir", str(jsons), "--reports-dir", str(reports)])
+    row = [l for l in nc.getvalue().splitlines() if l.startswith("NCNC_2020")][0]
+    assert row.rstrip().endswith("NOT COMPARABLE") and "NEEDS REBUILD" not in row, nc.getvalue()
+    assert "NOT COMPARABLE NCNC_2020: the PDF is the original text." in nc.getvalue(), nc.getvalue()
+    # stored rows that are only repeal notes must not cause a CHECK SPLIT verdict
+    make_act(pdfs / "REP_2005.pdf")
+    rep_rows = [dict(r) for r in full] + [
+        {"section_number": str(n), "section_title": "[Repealed]", "text": f"{n}. [Heading.] Rep. by Act 3 of 1930, s. 65."}
+        for n in range(11, 16)]
+    (jsons / "rep.json").write_text(json.dumps(rep_rows), encoding="utf-8")
+    ca.ACTS = [("REP_2005", "rep.json", "Act with repeal notes")]
+    ca.NOT_COMPARABLE = {}
+    rp = io.StringIO()
+    with contextlib.redirect_stdout(rp):
+        ca.main(["--pdf-dir", str(pdfs), "--json-dir", str(jsons), "--reports-dir", str(reports)])
+    row = [l for l in rp.getvalue().splitlines() if l.startswith("REP_2005")][0]
+    assert row.rstrip().endswith("OK") and "CHECK SPLIT" not in row, rp.getvalue()
+    assert "REP_2005: 5 stored sections are only repeal notes" in rp.getvalue(), rp.getvalue()
+    # ... but real sections missing from the PDF still do
+    real_rows = [dict(r) for r in full] + [
+        {"section_number": str(n), "section_title": f"Heading {n}", "text": f"{n}. Heading {n}.\u2014A long real section of law that the PDF lacks, number {n}, with plenty of words."}
+        for n in range(11, 16)]
+    (jsons / "rep.json").write_text(json.dumps(real_rows), encoding="utf-8")
+    rp2 = io.StringIO()
+    with contextlib.redirect_stdout(rp2):
+        ca.main(["--pdf-dir", str(pdfs), "--json-dir", str(jsons), "--reports-dir", str(reports)])
+    row = [l for l in rp2.getvalue().splitlines() if l.startswith("REP_2005")][0]
+    assert row.rstrip().endswith("CHECK SPLIT"), rp2.getvalue()
+    # the real IPC entry is in the list
+    import importlib; importlib.reload(ca)
+    assert "IPC_1860" in ca.NOT_COMPARABLE and "OLDER print" in ca.NOT_COMPARABLE["IPC_1860"]
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 print("ALL CHECK-ALL TESTS PASSED")

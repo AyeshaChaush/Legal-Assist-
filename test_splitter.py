@@ -332,7 +332,7 @@ assert "General Exceptions" in ipc["6"]["title"] and ipc["10"]["title"] == '"Man
 assert ipc["11"]["text"].rstrip().endswith("Association."), ipc["11"]["text"]
 assert ipc["120B"]["text"].rstrip().endswith("shall be punished."), ipc["120B"]["text"]          # CHAPTER VA banner trimmed
 assert ipc["120A"]["title"] == "Definition of criminal conspiracy"
-assert IPC[2]["footnote_pages"] == 2 and IPC[2]["marginal_blocks"] >= 10, IPC[2]
+assert IPC[2]["footnote_blocks"] == 2 and IPC[2]["marginal_blocks"] >= 10, IPC[2]
 
 # ------------------------------------------------------------------ IT Act style
 it = by(IT)
@@ -362,7 +362,7 @@ for n, sec in hma.items():
         assert w not in sec["text"], (n, w)
 assert "NULLITY" not in hma["10"]["text"] and "AND DIVORCE" not in hma["10"]["text"]     # two-line banner trimmed
 assert hma["9"]["text"].rstrip().endswith("by petition."), hma["9"]["text"]
-assert HMA[2]["footnote_pages"] == 2, HMA[2]
+assert HMA[2]["footnote_blocks"] == 2, HMA[2]
 
 # ------------------------------------------------------------------ the comparison itself now agrees with the stored text
 tmp = Path(tempfile.mkdtemp())
@@ -401,12 +401,12 @@ finally:
 PAGE_A = "Preamble text.\n1. Short title.—This Act is the Test Act.\n2. Definitions.—In this Act—\n1. The word “shall” was inserted by Act 18 of 2023.\n3. Offences.—Whoever offends shall be punished.\n4. Appeal.—An appeal lies to the court."
 PAGE_T = "ARRANGEMENT OF SECTIONS\n1. Short title.\n2. Definitions.\n3. Offences.\n4. Appeal."
 s_, w_, st_ = cv.split_with_stats(PAGE_T + "\n\f\n" + PAGE_A + "\n\f\nTHE SCHEDULE\nxyz")
-assert [x["number"] for x in s_] == ["1", "2", "3", "4"] and not w_ and st_["footnote_pages"] == 0, (s_, w_, st_)
+assert [x["number"] for x in s_] == ["1", "2", "3", "4"] and not w_ and st_["footnote_blocks"] == 0, (s_, w_, st_)
 
 # 1b. footnotes numbered continuously through the Act (57, 58 ...) are still recognised
 PAGE_B = "1. A.\u2014First sentence.\n2. B.\u2014Second sentence runs on\n57. Ins. by Act 4 of 1999, s. 2 (w.e.f. 1-1-2000).\n58. Subs. by s. 3, ibid., for \u201cold\u201d."
 s_, w_, st_ = cv.split_with_stats(PAGE_B + "\n\f\nand ends here.\n3. C.\u2014Third.")
-assert [x["number"] for x in s_] == ["1", "2", "3"] and st_["footnote_pages"] == 1, (s_, st_)
+assert [x["number"] for x in s_] == ["1", "2", "3"] and st_["footnote_blocks"] == 1, (s_, st_)
 assert s_[1]["text"].replace("\n", " ").endswith("Second sentence runs on and ends here."), s_[1]
 
 # 2. text without page breaks is never cut by the footnote rules
@@ -441,6 +441,192 @@ assert cv._norm("Act 3 of 1951[") == "act3of1951"                       # a year
 lt = "".join(f"{n}. T{n}.—Text {n}.\n" for n in ["152", "153", "153A", "153AA", "153B", "154"]) + "1. X.—x.\n"
 s_, w_ = cv.split_sections("1. First.—One.\n" + "".join(f"{n}. T.—Text.\n" for n in ["2", "3", "3A", "3AA", "3B", "4", "4A", "4AB", "4B", "5"]))
 assert [x["number"] for x in s_] == ["1", "2", "3", "3A", "3AA", "3B", "4", "4A", "4AB", "4B", "5"] and not w_, (nums((s_, w_)), w_)
+
+# ------------------------------------------------------------------ IPC "reflowed" layout (diagnostics of 2026-11-29)
+# A footnote block is opened by a ruled line and closed by another one; it may run over a page break;
+# a printed page number can sit between two sections; repealed sections show only a lone margin number.
+IPC2_PAGES = [
+f"""THE INDIAN PENAL CODE, 1860
+ACT NO. 45 OF 1860 1*
+CHAPTER I
+INTRODUCTION
+It is enacted as follows:--
+1.
+Title and extent of operation of the Code.
+1. Title and extent of operation of the Code.--This Act shall be
+called the Indian Penal Code, and shall 3*[extend to the whole of
+India 4*[except the State of Jammu and Kashmir]].
+2.
+Punishment of offences committed within India.
+2. Punishment of offences committed within India.--Every person
+shall be liable to punishment under this Code and not otherwise.
+11.
+"Person".
+11. "Person".--The word "person" includes any Company or Association.
+12.
+"Public".
+12. "Public".--The word "public" includes any class of the public.
+{SEP}
+1. Subs. by Act 3 of 1951, s. 3 and Sch., for "the States".
+2. Ins. by Act 52 of 1959, s. 2 (w.e.f. 15-1-1960).
+{SEP}
+13
+13.
+[Definition of "Queen".] Rep. by the A. O. 1950.
+14.
+"Servant of Government".
+1*[14. "Servant of Government".--The words "servant of
+Government" denote any officer or servant continued, appointed or
+employed in India by or under the authority of Government.]
+15.
+[Definition of "British India".] Rep. by the A. O. 1937.
+16.
+Definition of "Government of India".] Rep., ibid.
+17.
+"Government".
+2*[17 "Government".--The word "Government" denotes the Central
+Government or the Government of a 3****State.]
+18.
+"India".
+18. "India".--"India" means the territory of India excluding Jammu.
+19.
+"Judge".
+19. "Judge".--The word "Judge" denotes every person who is
+officially designated as a Judge, and every person--
+Tenth.--Every officer whose duty it is, as such officer, to
+take, receive, keep or expend any property, to make any survey or
+{SEP}
+1. Cl. First omitted by the A. O. 1950.
+2. Subs. by Act 10 of 1927, s. 2 and Sch. I, for "or Naval".
+""",
+f"""3. Subs. by the A. O. 1948, for "of the Queen while serving under
+any Government in British India or the Crown Representative".
+4. The words "the territories comprised in" were rep. by Act 48 of
+1952, s. 3 and Sch. II.
+{SEP}
+109
+20.
+"Court of Justice".
+20. "Court of Justice".--The words "Court of Justice" denote a Judge.
+21.
+"Illegal".
+"Legally bound to do".
+21. "Illegal". "Legally bound to do".--The word "illegal" is
+applicable to everything which is an offence.
+22.
+"Injury".
+22. "Injury".--The word "injury" denotes any harm whatever illegally caused.
+{SEP}
+1. Subs. by Act 3 of 1951, s. 3 and Sch., for "the States".
+7. The words "the territories comprised in" were rep. by Act 48 of
+1952, s. 3 and Sch. II.
+""",
+f"""23.
+Prohibition of fictitious stamps.
+1*[23. Prohibition of fictitious stamps.--(1) Whoever-
+(a) makes, knowingly utters, deals in or sells any fictitious stamp, or
+(b) knowingly uses for any postal purpose any fictitious stamp.
+(2) Any person who has in his possession any fictitious stamp
+shall be punished with fine.]
+24.
+Fraudulent use of false instrument for weighing.
+24. Fraudulent use of false instrument for weighing.--Whoever
+fraudulently uses any false instrument for weighing shall be punished.
+""",
+]
+IPC2 = cv.split_with_stats(as_text(IPC2_PAGES))
+ipc2 = by(IPC2)
+assert nums(IPC2) == ["1", "2", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24"], nums(IPC2)
+assert [w for w in IPC2[1] if not w.startswith("jumped from section 2 to 11")] == [], IPC2[1]
+for n, sec in ipc2.items():
+    for w in ("Subs. by", "Ins. by", "w.e.f", "Cl. First omitted", "territories comprised"):
+        assert w not in sec["text"], (n, w, sec["text"])       # a block over a page break and a closing ruled line
+    assert not re.search(r"(^|\n)\d{1,3}[A-Z]?\.\s*($|\n)", sec["text"]), (n, sec["text"])
+assert ipc2["12"]["text"].rstrip().endswith("any class of the public."), ipc2["12"]["text"]        # footnote 2 not glued on
+assert ipc2["13"]["text"] == '[Definition of "Queen".] Rep. by the A. O. 1950.' and ipc2["13"]["title"] == 'Definition of "Queen"'
+assert ipc2["15"]["text"].startswith('[Definition of "British India".] Rep.'), ipc2["15"]
+assert ipc2["16"]["title"] == 'Definition of "Government of India"', ipc2["16"]["title"]           # no opening bracket
+assert ipc2["17"]["text"].startswith('"Government".--The word "Government" denotes'), ipc2["17"]["text"]   # 2*[17 "Government".--
+assert ipc2["17"]["text"].rstrip().endswith("of a State.]"), ipc2["17"]["text"]
+assert ipc2["19"]["text"].rstrip().endswith("make any survey or"), ipc2["19"]["text"]               # cut where the block starts
+assert ipc2["22"]["text"].rstrip().endswith("illegally caused."), ipc2["22"]["text"]                # block with no closing line
+assert ipc2["21"]["title"] == '"Illegal". "Legally bound to do"', ipc2["21"]["title"]
+assert ipc2["23"]["text"].startswith("Prohibition of fictitious stamps.--(1) Whoever-"), ipc2["23"]["text"]
+assert IPC2[2]["footnote_blocks"] == 3 and IPC2[2]["margin"] >= 3, IPC2[2]
+
+# ------------------------------------------------------------------ Indian Contract Act: no space after the number
+ICA_TEXT = "\n\f\n".join([
+"""THE INDIAN CONTRACT ACT, 1872
+ARRANGEMENT OF SECTIONS
+1. Short title.
+2. Interpretation-clause.
+3. Communication, acceptance and revocation of proposals.
+4. Communication when complete.
+5. “Undue influence” defined.
+6. Agreement void.
+""",
+"""1. Short title.—This Act may be called the Indian Contract Act, 1872.
+Extent, Commencement.—It extends to the whole of India 2[ 3***]; and it shall come into force on
+the first day of September, 1872.
+2. Interpretation-clause.—In this Act the following words and expressions are used in the following
+senses, unless a contrary intention appears from the context:—
+(a) When one person signifies to another his willingness to do anything he is said to make a proposal.
+CHAPTER I
+OF THE COMMUNICATION, ACCEPTANCE AND REVOCATION OF PROPOSALS
+3.Communication, acceptance and revocation of proposals.—The communication of proposals
+is deemed to be made by any act or omission of the party proposing.
+11
+4.Communication when complete.—The communication of a proposal is complete when it comes to the knowledge of the person.
+Illustration
+A proposes by letter to sell a house to B.
+1[5.“Undue influence” defined.—(1) A contract is said to be induced by “undue influence” where the
+relations subsisting between the parties are such that one is in a position to dominate the will of the other.]
+6.[‘Goods’ of defined.] Rep. by s. 65, ibid.
+7.Agreement void.—An agreement is void.
+""",
+])
+ICA_S = cv.split_with_stats(ICA_TEXT)
+ica = by(ICA_S)
+assert nums(ICA_S) == ["1", "2", "3", "4", "5", "6", "7"], (nums(ICA_S), ICA_S[1])
+assert ica["3"]["title"] == "Communication, acceptance and revocation of proposals" and ica["3"]["text"].startswith("Communication, acceptance")
+assert "CHAPTER I" not in ica["2"]["text"] and "Illustration" in ica["4"]["text"]
+assert ica["5"]["text"].startswith("“Undue influence” defined.—(1) A contract") and "1[" not in ica["5"]["text"]
+assert ica["6"]["title"] == "‘Goods’ of defined" and ica["6"]["text"].startswith("[‘Goods’ of defined.] Rep."), ica["6"]
+assert ica["7"]["text"].startswith("Agreement void.—An agreement is void."), ica["7"]
+assert ICA_S[0] and not ICA_S[1], ICA_S[1]
+
+# ------------------------------------------------------------------ CrPC style: lone number, margin title, then "N. Title. Text" (no dash)
+CRPC_TEXT = "\n\f\n".join([
+"""THE CODE OF CRIMINAL PROCEDURE, 1973
+CHAPTER I
+PRELIMINARY
+1.
+Short title extent and commencement.
+1. Short title extent and commencement. (1) This Act may be
+called the Code of Criminal Procedure, 1973.
+(2) It extends to the whole of India.
+2.
+Definitions.
+2. Definitions. In this Code, unless the context otherwise
+requires,-
+(a) "bailable offence" means an offence which is shown as bailable.
+3.
+Court of Session.
+3.Court of Session. (1) The State Government shall establish a
+Court of Session for every sessions division.
+4.
+Subordination of Assistant Sessions Judges.
+4. Subordination of Assistant Sessions Judges.(1) All
+Assistant Sessions Judges shall be subordinate to the Sessions Judge.
+""",
+])
+CRPC_S = cv.split_with_stats(CRPC_TEXT)
+crpc = by(CRPC_S)
+assert nums(CRPC_S) == ["1", "2", "3", "4"], (nums(CRPC_S), CRPC_S[1])
+assert crpc["1"]["text"].startswith("Short title extent and commencement. (1) This Act"), crpc["1"]["text"]
+assert crpc["2"]["text"].rstrip().endswith("shown as bailable.") and "Court of Session" not in crpc["2"]["text"], crpc["2"]
+assert crpc["3"]["text"].startswith("Court of Session. (1) The State Government"), crpc["3"]["text"]
+assert crpc["4"]["text"].startswith("Subordination of Assistant Sessions Judges.(1) All"), crpc["4"]["text"]
 
 # ------------------------------------------------------------------ same answer as the OLD splitter on ordinary Acts
 def legacy_split(text):
@@ -536,7 +722,7 @@ try:
         got = cv.split_with_stats(raw)
         assert nums(got) == nums(expect), (name, nums(got), nums(expect))
         assert [s["text"] for s in got[0]] == [s["text"] for s in expect[0]], name
-        assert got[2]["footnote_pages"] == expect[2]["footnote_pages"], (name, got[2], expect[2])
+        assert got[2]["footnote_blocks"] == expect[2]["footnote_blocks"], (name, got[2], expect[2])
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

@@ -2,7 +2,8 @@
 Legal Assist+ : put a rebuilt Act into the app (statute JSON + vector index), safely
 -------------------------------------------------------------------------------------
 Takes the official PDF, rebuilds the Act's sections word-for-word (see build_statute_json.py),
-then replaces ONLY that Act's vectors inside your existing FAISS index. Your judgment chunks
+then replaces ONLY that Act's vectors inside your existing FAISS index (sections that exist only in the new
+text, such as 19A, are appended at the end of the index). Your judgment chunks
 and every other Act are not touched, and build_vector_db.py is NOT re-run (so the random
 judgment sampling cannot change).
 
@@ -92,7 +93,11 @@ def _clean_num(v):
 
 
 def find_target_chunks(chunks, rows):
-    wanted = {bsj._num(r): r for r in rows}
+    """Returns (index_of, wanted, to_add).
+    index_of: section number -> position of its chunk in the index (sections that are already indexed).
+    wanted:   section number -> row, for those sections.
+    to_add:   rows flagged added_from_pdf that are not in the index yet (they will be appended)."""
+    by_num = {bsj._num(r): r for r in rows}
     act_names = {r.get("act_name") for r in rows if r.get("act_name")}
     if not act_names:
         raise SystemExit("The JSON rows have no act_name field, so I cannot tell which index chunks belong to this Act.")
@@ -101,14 +106,17 @@ def find_target_chunks(chunks, rows):
         if not isinstance(c, dict) or c.get("chunk_type", "statute") != "statute":
             continue
         n = _clean_num(c.get("number", ""))
-        if c.get("act_name") in act_names and n in wanted:
+        if c.get("act_name") in act_names and n in by_num:
             found.setdefault(n, []).append(i)
-    missing = sorted(set(wanted) - set(found), key=lambda x: (len(x), x))
+    not_indexed = [n for n in by_num if n not in found]
+    to_add = {n: by_num[n] for n in not_indexed if by_num[n].get("added_from_pdf")}
+    missing = sorted(set(not_indexed) - set(to_add), key=lambda x: (len(x), x))
     dups = {n: v for n, v in found.items() if len(v) > 1}
     if missing or dups:
         raise SystemExit(f"Index and JSON do not line up. Sections missing from the index: {missing[:10]}; "
                          f"sections found more than once: {list(dups)[:10]}. Nothing changed.")
-    return {n: v[0] for n, v in found.items()}, wanted
+    index_of = {n: v[0] for n, v in found.items()}
+    return index_of, {n: by_num[n] for n in index_of}, to_add
 
 
 def check_texts_match(chunks, index_of, old_rows):
@@ -123,7 +131,11 @@ def check_texts_match(chunks, index_of, old_rows):
 
 # ---------------------------------------------------------------- backup / restore
 def make_backup(json_path):
-    folder = BACKUP_ROOT / time.strftime("%Y%m%d_%H%M%S")
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    folder, k = BACKUP_ROOT / stamp, 1
+    while folder.exists():                      # two applies in the same second must not share a backup
+        k += 1
+        folder = BACKUP_ROOT / f"{stamp}_{k}"
     folder.mkdir(parents=True, exist_ok=False)
     shutil.copy2(VECTOR_DIR / INDEX_FILE, folder / INDEX_FILE)
     shutil.copy2(VECTOR_DIR / META_FILE, folder / META_FILE)
@@ -150,6 +162,9 @@ def main(argv=None):
     ap.add_argument("--json", help="current statute JSON (default: json_path in law_sources.json)")
     ap.add_argument("--apply", action="store_true", help="really change the JSON and the vector index (after a backup)")
     ap.add_argument("--restore", help="restore from a backup folder under data\\backups")
+    ap.add_argument("--force", action="store_true",
+                    help="go ahead although section numbers differ (sections only in the PDF are ADDED, "
+                         "sections only in the old JSON are kept as they are); read the differences first")
     a = ap.parse_args(argv)
 
     if a.restore:
@@ -169,12 +184,13 @@ def main(argv=None):
         dest.parent.mkdir(parents=True, exist_ok=True)
         os.replace(stray, dest)
         print(f"Moved {stray} -> {dest} (it must not sit in the statutes folder).")
-    old_data, new_data, info, report = bsj.run_rebuild(a.act, a.pdf, json_path, rebuilt_path)
+    old_data, new_data, info, report = bsj.run_rebuild(a.act, a.pdf, json_path, rebuilt_path, force=a.force)
     old_rows, new_rows = bsj._rows(old_data)[0], bsj._rows(new_data)[0]
 
     print(f"\n[1/3] Rebuilt {len(new_rows)} sections from the PDF.")
     print(f"      identical {len(info['same'])}, gained content {len(info['grew'])}, "
-          f"wording differed {len(info['rewritten'])}.")
+          f"wording differed {len(info['rewritten'])}, added {len(info.get('added', []))}, "
+          f"schedules kept {len(info.get('schedule_kept', []))}.")
     print(f"      Review report: {report}")
     if info["odd_end"]:
         print(f"      {len(info['odd_end'])} section(s) end without punctuation (maybe a stray heading):")
@@ -191,9 +207,10 @@ def main(argv=None):
         raise SystemExit(f"Unexpected chunk metadata (type {type(chunks).__name__}, "
                          f"{len(chunks) if hasattr(chunks, '__len__') else '?'} items vs {index.ntotal} vectors).")
 
-    index_of, wanted = find_target_chunks(chunks, new_rows)
+    index_of, wanted, to_add = find_target_chunks(chunks, new_rows)
     check_texts_match(chunks, index_of, old_rows)
-    print(f"[2/3] Found all {len(index_of)} chunks of this Act in the index ({index.ntotal} vectors in total).")
+    print(f"[2/3] Found all {len(index_of)} chunks of this Act in the index ({index.ntotal} vectors in total)."
+          + (f" {len(to_add)} new section(s) will be added." if to_add else ""))
 
     vectors = np.ascontiguousarray(index.reconstruct_n(0, index.ntotal), dtype="float32")
     embed = load_embedder()
@@ -221,8 +238,23 @@ def main(argv=None):
         updated[index_of[n]] = new_vecs[k]
     changed = sum(1 for n in order if new_chunks[index_of[n]]["text"].strip() != _f(chunks[index_of[n]], "text").strip())
 
+    # sections that exist only in the new text are appended (same fields as a neighbouring chunk of this Act)
+    add_chunks = []
+    if to_add:
+        template_chunk = chunks[max(index_of.values())]
+        for n, row in to_add.items():
+            c = dict(template_chunk)
+            c["number"] = n
+            c["title"] = (row.get("section_title") or row.get("title") or "").strip()
+            c["text"] = row["text"]
+            add_chunks.append(c)
+        add_vecs = embed([tfn(c) for c in add_chunks], normalize)
+        updated = np.vstack([updated, add_vecs])
+        new_chunks = new_chunks + add_chunks
+
     if not a.apply:
-        print(f"\nPREVIEW ONLY: nothing in the app was changed. {changed} of {len(order)} chunks would get new text.")
+        print(f"\nPREVIEW ONLY: nothing in the app was changed. {changed} of {len(order)} chunks would get new text"
+              + (f", and {len(add_chunks)} new section(s) would be ADDED: {', '.join(to_add)}." if add_chunks else "."))
         print("To apply (close the Streamlit app first), run the same command with  --apply  added.")
         return
 
@@ -243,13 +275,18 @@ def main(argv=None):
     chk_index = faiss.read_index(str(index_path))
     with open(meta_path, "rb") as fh:
         chk_chunks = pickle.load(fh)
-    assert chk_index.ntotal == index.ntotal and len(chk_chunks) == len(chunks), "size changed"
+    assert chk_index.ntotal == index.ntotal + len(add_chunks) and len(chk_chunks) == len(chunks) + len(add_chunks), "size changed"
     probe = (info["grew"] or info["rewritten"] or [(order[0], 0)])[0][0]
     pi = index_of[probe]
     dist, ids = chk_index.search(embed([tfn(chk_chunks[pi])], normalize), 1)
     assert int(ids[0][0]) == pi and float(dist[0][0]) < 1e-3, "search check failed"
     assert chk_chunks[pi]["text"].strip() == wanted[probe]["text"].strip(), "text check failed"
-    print(f"Applied. {changed} chunks updated; index still has {chk_index.ntotal} vectors.")
+    if add_chunks:
+        ai = index.ntotal
+        dist, ids = chk_index.search(embed([tfn(chk_chunks[ai])], normalize), 1)
+        assert int(ids[0][0]) == ai and float(dist[0][0]) < 1e-3, "search check failed for an added section"
+        print(f"Added {len(add_chunks)} new section(s): {', '.join(to_add)}.")
+    print(f"Applied. {changed} chunks updated; the index now has {chk_index.ntotal} vectors (it had {index.ntotal}).")
     print(f"Check passed: searching for Section {probe} finds its new text.")
     print(f"To undo everything:  python apply_rebuilt_statute.py --restore \"{folder}\"")
 

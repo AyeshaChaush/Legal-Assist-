@@ -52,6 +52,28 @@ REGRESSION_ACTS = [
 ]
 
 
+# PDFs that cannot be compared with the stored text by this tool, whatever the splitter does. The PDF on file is a
+# different KIND of document from the stored JSON, so a comparison would only produce noise. Never rebuild from them.
+NOT_COMPARABLE = {
+    "IPC_1860": "the PDF on file is an OLDER print of the Code (it has no 2013 sections such as 326A, 354A-D, 370A, "
+                "376E and the old wording of 370, 375 and 376), so the stored JSON is NEWER than the PDF - rebuilding "
+                "from it would make the data worse",
+    "CrPC_1973": "the PDF is the ORIGINAL 1974 text with the amending Acts printed after it; the stored JSON is the "
+                 "amended code, so sections differ by design",
+    "MRC_1999": "the PDF prints each marginal note on the same lines as the section text, so the text cannot be "
+                "separated reliably",
+}
+
+
+# a stored row that is only a repeal note ("Rep. by s. 65, ibid.", "Omitted ...", "[Repealed]")
+REPEALED_RE = re.compile(r"\b(Rep\.|Repealed|Omitted|Rep\s+by)", re.I)
+
+
+def repealed_placeholders(result, stored):
+    """Stored sections that the PDF does not number as sections because they are only repeal notes."""
+    return [n for n in result["missing"] if len(stored[n]["text"]) < 300 and REPEALED_RE.search(stored[n]["text"])]
+
+
 def find_pdf(act_id, pdf_dir=PDF_DIR):
     pdf_dir = Path(pdf_dir)
     if not pdf_dir.is_dir():
@@ -84,12 +106,14 @@ def check_one(act_id, json_path, pdf_path, reports_dir):
     sections, warnings = cv.split_sections(cv.extract_text(pdf_path))
     stored = cv.load_stored(json_path)
     result = cv.compare(sections, stored)
+    placeholders = repealed_placeholders(result, stored)
     report = cv.build_report(act_id, str(pdf_path), f"{json_path} (stored JSON)", result, sections, stored, warnings)
     reports_dir.mkdir(parents=True, exist_ok=True)
     out = reports_dir / f"{act_id}_{time.strftime('%Y%m%d_%H%M%S')}.md"
     out.write_text(report, encoding="utf-8")
     return {"pdf": len(sections), "json": len(stored), "warn": len(warnings), "result": result,
-            "verdict": verdict(result, len(sections), len(stored), warnings), "report": out}
+            "placeholders": placeholders,
+            "verdict": verdict(result, len(sections), len(stored) - len(placeholders), warnings), "report": out}
 
 
 def main(argv=None):
@@ -126,6 +150,8 @@ def main(argv=None):
             lines.append(f"{act_id:<11}{name[:36]:<38}{'':>10}{'':>23}  ERROR: {e}")
             continue
         res = r["result"]
+        if act_id in NOT_COMPARABLE:
+            r["verdict"] = "NOT COMPARABLE"
         lines.append(f"{act_id:<11}{name[:36]:<38}{str(r['pdf']) + '/' + str(r['json']):>10}{len(res['unchanged']):>6}"
                      f"{len(res['minor']):>6}{len(res['abridged']):>6}{len(res['changed']):>5}  {r['verdict']}")
         rows.append((act_id, r))
@@ -136,6 +162,11 @@ def main(argv=None):
                  "line up, so read that report first.")
     lines.append("SPLIT FAILED = the PDF could not be split into sections properly, so the comparison is NOT valid "
                  "(run diagnose_pdf.py for that Act).")
+    notes = [f"NOT COMPARABLE {i}: {why}." for i, why in NOT_COMPARABLE.items() if any(x[0] == i for x in rows)]
+    notes += [f"{i}: {len(r['placeholders'])} stored sections are only repeal notes (\"Rep. by ...\") that the PDF does "
+              f"not number as sections; they are left out of the count check." for i, r in rows if r["placeholders"]]
+    if notes:
+        lines += notes
     text = "\n".join(lines)
     print("\n" + text)
     if rows:
