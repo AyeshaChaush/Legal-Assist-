@@ -28,6 +28,8 @@ import groq as groq_module
 from dotenv import load_dotenv
 import os
 
+from query_legal_assist import is_repealed_placeholder  # one shared rule for "this row is only a repeal note"
+
 # ---------------------------------------------------------
 # SETTINGS (matching query_legal_assist.py for consistency)
 # ---------------------------------------------------------
@@ -149,7 +151,7 @@ def retrieve_law(question, law_index, law_chunks, embed_model, top_k=LAW_TOP_K, 
     Central law (Central and State law apply simultaneously in India).
     """
     query_vector = embed_model.encode([question], convert_to_numpy=True)
-    search_k = top_k * 4 if jurisdiction_filter else top_k
+    search_k = top_k * 4  # over-fetch: repeal notes and other states' law are dropped below
     distances, indices = law_index.search(query_vector.astype("float32"), search_k)
 
     results = []
@@ -157,6 +159,8 @@ def retrieve_law(question, law_index, law_chunks, embed_model, top_k=LAW_TOP_K, 
         if idx == -1 or dist > LAW_DISTANCE_THRESHOLD:
             continue
         chunk = law_chunks[idx]
+        if is_repealed_placeholder(chunk):
+            continue  # a repealed/omitted section is not law a contract can be checked against
         if jurisdiction_filter and chunk.get("jurisdiction", "Central") not in ("Central", jurisdiction_filter):
             continue
         results.append({**chunk, "distance": float(dist)})
@@ -211,6 +215,9 @@ STRICT FORMATTING RULES:
   situation factually so they can make an informed decision.
 - If the retrieved clauses or law don't actually answer the question, say so honestly
   in the first sentence rather than padding with unrelated detail.
+- When you cite law, write the Act name EXACTLY as it appears in the source header (never
+  shorten or abbreviate it) together with the section number. Different Acts can share a
+  section number, so never mix them up.
 
 YOUR DOCUMENT'S RELEVANT CLAUSES:
 {clause_blocks if clause_blocks else "(No closely matching clause found in your document.)"}
@@ -303,6 +310,8 @@ For EACH clause below, assess:
 - Why it might be risky, unusual, one-sided, or unenforceable (if applicable) --
   reference the relevant law provided if it applies
 - If the clause seems standard and fair, say so briefly -- don't manufacture risk where none exists
+- When you mention law, write the Act name exactly as listed under "Potentially relevant law"
+  (never abbreviate it) together with the section number
 
 Format your response as a clear list, one entry per clause, like this:
 Clause [number] -- Risk: [level]

@@ -157,4 +157,13 @@ for text, expect in (("Rep. by s. 65, ibid.", True), ("[Omitted.]", True), ("[Re
     assert q.is_repealed_placeholder({"text": text, "chunk_type": "statute"}) is expect, text
 assert q.is_repealed_placeholder({"text": "Rep. by s. 1", "chunk_type": "judgment"}) is False
 assert q.is_repealed_placeholder({"text": "Section 6 (Guardianship in marriage) was omitted by Act 68 of 1976. No operative text currently exists under this section.", "chunk_type": "statute"})
+# 13) a repealed section asked for by number is marked, and the prompt tells the model it is repealed
+r = q.retrieve("what does section 239 of the Indian Contract Act say", idx, CHUNKS, model)
+assert r[0].get("repealed") is True and q.REPEALED_TAG in r[0]["title"], r[0]
+pr = q.build_prompt("what does section 239 of the Indian Contract Act say", r)
+assert "REPEALED OR OMITTED SECTION" in pr and "NO operative text" in pr and "Do NOT explain what it used to" in pr, pr
+assert "Rep. by s. 73 and the Second Schedule, ibid." in pr
+r = q.retrieve("what does section 19A of the Indian Contract Act say", idx, CHUNKS, model)
+assert not r[0].get("repealed") and q.REPEALED_TAG not in r[0]["title"]
+assert "REPEALED OR OMITTED SECTION]" not in q.build_prompt("x", r)
 print("ALL QUERY TESTS PASSED")

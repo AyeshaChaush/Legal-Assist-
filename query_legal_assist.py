@@ -134,6 +134,9 @@ PLACEHOLDER_RE = re.compile(
     r"^\s*(?:\d+[A-Za-z]{0,2}\.\s*)?(?:\[[^\]]{0,250}\]\.?\s*)?[\[(]?\s*(?:Rep\.|Repealed|Omitted|Rep\s+by)", re.I)
 
 
+REPEALED_TAG = "[REPEALED / OMITTED - no operative text]"
+
+
 def is_repealed_placeholder(chunk):
     if chunk.get("chunk_type") == "judgment":
         return False
@@ -302,6 +305,10 @@ def retrieve(question, index, chunks, embed_model, top_k=TOP_K, jurisdiction_fil
                 exact_dist[i] = float(((index.reconstruct(i) - query_vector[0]) ** 2).sum())
             exact_idx = sorted(exact_idx, key=lambda i: exact_dist[i])[:MAX_EXACT_WHEN_ACT_NOT_NAMED]
     exact = [{**chunks[i], "distance": exact_dist.get(i, 0.0), "match_type": "exact_number"} for i in exact_idx]
+    for c in exact:
+        if is_repealed_placeholder(c):
+            c["repealed"] = True
+            c["title"] = f"{c['title']} {REPEALED_TAG}"
 
     # "Explain the X Act": gather that Act's key sections instead of relying on one
     # similarity search, which scores poorly for broad questions with no specific topic.
@@ -355,6 +362,14 @@ def build_prompt(question, retrieved_chunks):
             context_blocks.append(
                 f"[Source {i} - Court Judgment] {c['act_name']} ({c['title']}):\n{c['text']}"
             )
+        elif c.get("repealed"):
+            # the section no longer exists: say so, never describe what it used to say from its heading alone
+            context_blocks.append(
+                f"[Source {i} - REPEALED OR OMITTED SECTION] {c['act_name']}, Section {c['number']} "
+                f"(former heading: {str(c['title']).replace(REPEALED_TAG, '').strip()}). This section has been "
+                f"repealed or omitted and has NO operative text. The only text stored for it is the note: "
+                f"\"{c['text']}\""
+            )
         else:
             context_blocks.append(
                 f"[Source {i} - Statute] {c['act_name']}, Section {c['number']} "
@@ -393,6 +408,9 @@ RULES:
   as if they were the same kind of authority
 - If the sources do not contain enough information to answer, say so clearly in the
   first sentence.
+- If a source is marked REPEALED OR OMITTED, say plainly in the first sentence that the
+  section has been repealed or omitted and quote its note. Do NOT explain what it used to
+  provide and do NOT describe its former heading as if it were current law.
 - Explain the answer in simple, plain language a non-lawyer can understand.
 - Do not give personal legal advice; frame answers as general legal information.
 - Do NOT use markdown tables unless comparing 3+ distinct items side by side. For a
