@@ -2,16 +2,17 @@
 import sys, types
 import numpy as np
 
-# stand-ins for the heavy libraries, only when they are not installed
+# Stand-ins for the heavy libraries, ALWAYS (never the real ones): this test needs no model, index or network,
+# and importing the real sentence_transformers breaks on some installs (it pulls in `datasets`).
+import importlib.machinery
+
 for mod, attrs in (("faiss", {}), ("sentence_transformers", {"SentenceTransformer": object}),
                    ("groq", {"Groq": object}), ("dotenv", {"load_dotenv": lambda *a, **k: None})):
-    try:
-        __import__(mod)
-    except ImportError:
-        m = types.ModuleType(mod)
-        for k, v in attrs.items():
-            setattr(m, k, v)
-        sys.modules[mod] = m
+    m = types.ModuleType(mod)
+    m.__spec__ = importlib.machinery.ModuleSpec(mod, None)
+    for k, v in attrs.items():
+        setattr(m, k, v)
+    sys.modules[mod] = m
 
 import query_legal_assist as q
 

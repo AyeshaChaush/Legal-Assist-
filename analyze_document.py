@@ -29,6 +29,7 @@ from dotenv import load_dotenv
 import os
 
 from query_legal_assist import is_repealed_placeholder  # one shared rule for "this row is only a repeal note"
+from prompt_guard import UNTRUSTED_NOTE, wrap_untrusted, strip_active_content  # uploaded text is untrusted
 
 # ---------------------------------------------------------
 # SETTINGS (matching query_legal_assist.py for consistency)
@@ -219,8 +220,10 @@ STRICT FORMATTING RULES:
   shorten or abbreviate it) together with the section number. Different Acts can share a
   section number, so never mix them up.
 
+{UNTRUSTED_NOTE}
+
 YOUR DOCUMENT'S RELEVANT CLAUSES:
-{clause_blocks if clause_blocks else "(No closely matching clause found in your document.)"}
+{wrap_untrusted(clause_blocks) if clause_blocks else "(No closely matching clause found in your document.)"}
 
 RELEVANT INDIAN LAW:
 {law_blocks if law_blocks else "(No closely matching law found in the knowledge base.)"}
@@ -247,7 +250,7 @@ def ask_llm(prompt, groq_client, max_tokens=900, max_retries=4):
             )
             content = response.choices[0].message.content
             if content and content.strip():
-                return content
+                return strip_active_content(content)
             # Empty response -- retry once more before giving up
             print(f"  [Got an empty response -- retrying ({attempt + 1}/{max_retries})]")
             time.sleep(2)
@@ -296,7 +299,7 @@ def review_clause_batch(clause_batch, law_index, law_chunks, embed_model, groq_c
             for l in relevant_law
         ) or "  (no directly relevant law found)"
         blocks.append(
-            f"Clause {c['clause_number']}:\n{c['text']}\n\nPotentially relevant law:\n{law_text}"
+            f"Clause {c['clause_number']}:\n{wrap_untrusted(c['text'])}\n\nPotentially relevant law:\n{law_text}"
         )
 
     combined = "\n\n---\n\n".join(blocks)
@@ -319,6 +322,8 @@ Clause [number] -- Risk: [level]
 
 Do NOT use markdown tables. Do NOT use raw HTML tags like <br>. Use plain paragraphs
 and bullet points only.
+
+{UNTRUSTED_NOTE}
 
 CLAUSES TO REVIEW:
 {combined}
@@ -355,8 +360,10 @@ For each checklist item, say whether it APPEARS PRESENT or APPEARS MISSING,
 in one line each, based on the clause summaries. If missing, briefly note why
 it might matter. Do not invent clauses that aren't suggested by the summaries.
 
+{UNTRUSTED_NOTE}
+
 CLAUSE SUMMARIES:
-{compact_summary}
+{wrap_untrusted(compact_summary)}
 
 CHECKLIST REVIEW:"""
 

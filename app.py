@@ -1,5 +1,6 @@
 """
-Legal Assist+ : Streamlit UI (v3, with real authentication and encrypted storage)
+Legal Assist+ : Streamlit UI (v4: authentication, encrypted storage, login lockout, admin
+security dashboard, tamper-evident audit log, integrity certificates, prompt-injection guard)
 ------------------------------------------------
 Connects directly to your existing backend logic (analyze_document.py and
 query_legal_assist.py). This version adds: persistent chat history (saved to
@@ -30,6 +31,8 @@ from pathlib import Path
 import streamlit as st
 
 import security_utils as su
+import prompt_guard as pg
+import ots_anchor as oa
 
 from analyze_document import (
     extract_text_from_pdf,
@@ -66,6 +69,7 @@ def security_bootstrap():
     su.init_db()
     su._master_key()
     su._jwt_secret()
+    su.run_integrity_checks(cli=True)   # writes 'integrity_failure' to the audit log if a chain or anchor is broken
     return su.purge_expired()
 
 
@@ -153,6 +157,7 @@ def clean_answer_text(text):
     """
     if not text:
         return text
+    text = pg.strip_active_content(text)   # an image link in model output would make the browser call another server
     text = re.sub(r"<br\s*/?>", "\n\n", text, flags=re.IGNORECASE)
     text = re.sub(r"<[^>]+>", "", text)  # strip any other stray HTML tags
     return html.unescape(text)
@@ -206,6 +211,12 @@ if "doc_id" not in st.session_state:
     st.session_state.doc_id = None
 if "last_upload_sig" not in st.session_state:
     st.session_state.last_upload_sig = None
+if "rejected_sig" not in st.session_state:
+    st.session_state.rejected_sig = None
+if "doc_injection_flags" not in st.session_state:
+    st.session_state.doc_injection_flags = []
+if "cert" not in st.session_state:
+    st.session_state.cert = None
 
 
 def go_to(page_name):
@@ -227,6 +238,7 @@ def reset_doc_state():
     st.session_state.doc_review_results = []
     st.session_state.doc_missing_report = ""
     st.session_state.doc_id = None
+    st.session_state.doc_injection_flags = []
 
 
 def start_session(user):
@@ -238,6 +250,8 @@ def start_session(user):
     st.session_state.doc_qa_history_by_doc = saved["doc_qa_history"]
     reset_doc_state()
     st.session_state.last_upload_sig = None
+    st.session_state.rejected_sig = None
+    st.session_state.cert = None
 
 
 def end_session():
@@ -248,11 +262,14 @@ def end_session():
     st.session_state.doc_qa_history_by_doc = {}
     reset_doc_state()
     st.session_state.last_upload_sig = None
+    st.session_state.rejected_sig = None
+    st.session_state.cert = None
     st.session_state.page = "welcome"
 
 
 # Enforce JWT validity (8-hour expiry) on every interaction.
 if st.session_state.token and not su.verify_token(st.session_state.token):
+    su.audit("session_expired", st.session_state.user)
     end_session()
 
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
@@ -301,14 +318,18 @@ with st.sidebar:
     user = st.session_state.user
     if user:
         st.success(f"Signed in as **{user['email']}**")
+        if su.is_admin(user["id"]):
+            st.button("Security dashboard", use_container_width=True, on_click=go_to, args=("security",))
         if st.button("Log Out", use_container_width=True):
+            su.audit("logout", user)
             end_session()
             st.rerun()
         with st.expander("Privacy & my data"):
             st.caption(
                 "Uploaded documents are encrypted (AES-256) and automatically "
                 f"deleted after {su.DEFAULT_RETENTION_DAYS} days. Your chat history is "
-                "stored encrypted and visible only to you."
+                "stored encrypted and visible only to you. Security events (logins, uploads) "
+                "are kept in a tamper-evident log that never contains your document text or file names."
             )
             confirm = st.checkbox(
                 "Permanently delete my account, documents and chats",
@@ -374,13 +395,13 @@ def render_welcome():
                     password = st.text_input("Password", type="password")
                     submitted = st.form_submit_button("Log In", use_container_width=True)
                 if submitted:
-                    user = su.authenticate(email, password)
+                    user, login_msg = su.login(email, password)   # includes the lockout after repeated failures
                     if user:
                         start_session(user)
                         go_to("home")
                         st.rerun()
                     else:
-                        st.error("Incorrect email or password.")
+                        st.error(login_msg)
 
             with tab_signup:
                 with st.form("signup_form"):
@@ -523,16 +544,21 @@ def open_saved_document(doc_id):
         return False
 
     name = next((d["original_name"] for d in su.list_documents(user["id"]) if d["id"] == doc_id), "document.pdf")
-    with st.spinner("Opening your saved document..."):
-        raw_text = extract_text_from_pdf(io.BytesIO(data))
-        clauses = split_into_clauses(raw_text)
-        clause_embeddings = embed_clauses(clauses, embed_model)
+    try:
+        with st.spinner("Opening your saved document..."):
+            raw_text = extract_text_from_pdf(io.BytesIO(data))
+            clauses = split_into_clauses(raw_text)
+            clause_embeddings = embed_clauses(clauses, embed_model)
+    except Exception:
+        st.error("This saved document could not be read as a PDF.")
+        return False
 
     reset_doc_state()
     st.session_state.doc_name = name
     st.session_state.doc_id = doc_id
     st.session_state.doc_clauses = clauses
     st.session_state.doc_embeddings = clause_embeddings
+    st.session_state.doc_injection_flags = pg.scan_injection(raw_text)
 
     review = su.load_review(user["id"], doc_id)
     if review:
@@ -576,6 +602,86 @@ def render_saved_documents():
             "Saved documents and their reviews are encrypted and removed automatically "
             f"after {su.DEFAULT_RETENTION_DAYS} days."
         )
+        render_certificate_tools(user, chosen)
+
+
+def render_certificate_tools(user, doc_id):
+    """Integrity certificate for the chosen document, and a verifier for certificates issued earlier."""
+    st.markdown("**Integrity certificate**")
+    st.caption(
+        "Proves your stored file is unchanged since you uploaded it. It records the file's SHA-256 "
+        "fingerprint in a tamper-evident hash chain (a ledger, not a public blockchain). The document "
+        "text itself is never part of the certificate."
+    )
+    if st.button("Create integrity certificate", use_container_width=True, key="cert_btn"):
+        try:
+            st.session_state.cert = su.integrity_certificate(user["id"], doc_id)
+            su.audit("certificate_issued", user, f"doc={doc_id}")
+        except Exception as e:
+            st.session_state.cert = None
+            st.error(f"Could not create the certificate: {e}")
+
+    cert = st.session_state.cert
+    if cert and cert.get("doc_id") == doc_id:
+        (st.success if cert["file_intact"] else st.error)(
+            "Stored file is unchanged since upload." if cert["file_intact"]
+            else "The stored file does NOT match its original fingerprint."
+        )
+        (st.success if cert["ledger_entry_ok"] else st.error)(
+            "Fingerprint is recorded in the ledger." if cert["ledger_entry_ok"]
+            else "Fingerprint is not correctly recorded in the ledger."
+        )
+        (st.success if cert["chain_ok"] else st.error)(
+            "Ledger chain is intact." if cert["chain_ok"] else "The ledger chain is broken."
+        )
+        if cert["anchored_by"]:
+            st.info(f"Covered by {len(cert['anchored_by'])} signed anchor(s).")
+        else:
+            st.caption("Not covered by an admin anchor yet. The certificate is still valid.")
+        st.download_button(
+            "Download certificate (JSON)",
+            data=json.dumps(cert, indent=2),
+            file_name=f"integrity_certificate_{doc_id[:8]}.json",
+            mime="application/json",
+            key="cert_download",
+        )
+
+    with st.expander("Verify a certificate"):
+        cert_file = st.file_uploader("Certificate file (.json)", type=["json"], key="verify_cert_file")
+        pdf_copy = st.file_uploader("Your own copy of the PDF (optional)", type=["pdf"], key="verify_pdf_copy")
+        if cert_file:
+            try:
+                loaded = json.loads(cert_file.getvalue().decode("utf-8"))
+                if not isinstance(loaded, dict):
+                    raise ValueError("not a certificate")
+                ok, problems = su.verify_certificate(loaded)
+            except Exception:
+                st.error("This does not look like a Legal Assist+ certificate.")
+            else:
+                if ok:
+                    st.success("Certificate is genuine and the ledger still contains the recorded entry.")
+                else:
+                    st.error("Certificate check failed: " + "; ".join(problems))
+                if pdf_copy:
+                    if su.file_matches_certificate(loaded, pdf_copy.getvalue()):
+                        st.success("Your PDF has exactly the fingerprint written on the certificate.")
+                    else:
+                        st.error("Your PDF does NOT match the fingerprint on the certificate.")
+
+
+def render_injection_warning():
+    flags = st.session_state.doc_injection_flags
+    if not flags:
+        return
+    st.warning(
+        "**This document contains text that looks like instructions to an AI reviewer.** "
+        "Legal Assist+ treats everything inside your document as data and ignores such "
+        "instructions, but a clause that tries to steer an automated review is itself worth "
+        "a close look. The review below is not affected."
+    )
+    with st.expander(f"What was found ({len(flags)})"):
+        for f in flags:
+            st.text(f"- {f['label']}: {f['snippet']}")
 
 
 def render_doc():
@@ -596,25 +702,56 @@ def render_doc():
 
     upload_sig = (uploaded_file.name, uploaded_file.size) if uploaded_file else None
     if uploaded_file and upload_sig != st.session_state.last_upload_sig:
-        st.session_state.last_upload_sig = upload_sig
         file_bytes = uploaded_file.getvalue()
-        new_doc_id = None
-        if st.session_state.user:
-            new_doc_id = su.store_document(st.session_state.user["id"], uploaded_file.name, file_bytes)
-        uploaded_file.seek(0)
-        with st.spinner("Extracting and splitting your document into clauses..."):
-            raw_text = extract_text_from_pdf(uploaded_file)
-            clauses = split_into_clauses(raw_text)
-            clause_embeddings = embed_clauses(clauses, embed_model)
+        ok, problem = su.validate_upload(uploaded_file.name, file_bytes)   # size, type and PDF header
+        if not ok:
+            st.error(problem)
+            if st.session_state.rejected_sig != upload_sig:
+                st.session_state.rejected_sig = upload_sig
+                su.audit("upload_rejected", st.session_state.user, problem)
+        else:
+            new_doc_id = None
+            can_continue = True
+            if st.session_state.user:
+                try:
+                    new_doc_id = su.store_document(st.session_state.user["id"], uploaded_file.name, file_bytes)
+                except ValueError as e:      # too large, or the per-user document limit
+                    st.error(str(e))
+                    can_continue = False
+            if can_continue:
+                st.session_state.last_upload_sig = upload_sig
+                uploaded_file.seek(0)
+                try:
+                    with st.spinner("Extracting and splitting your document into clauses..."):
+                        raw_text = extract_text_from_pdf(uploaded_file)
+                        clauses = split_into_clauses(raw_text)
+                        if not clauses:
+                            raise ValueError("no text found")
+                        clause_embeddings = embed_clauses(clauses, embed_model)
+                except Exception:
+                    st.error(
+                        "We could not read any text from this PDF. It may be damaged, password-protected, "
+                        "or a scan made of images."
+                    )
+                    su.audit("upload_unreadable", st.session_state.user)
+                    if new_doc_id:
+                        su.delete_document(st.session_state.user["id"], new_doc_id)
+                else:
+                    flags = pg.scan_injection(raw_text)
+                    if flags:
+                        su.audit("injection_flagged", st.session_state.user,
+                                 f"{len(flags)} pattern(s)" + (f" doc={new_doc_id}" if new_doc_id else ""))
+                    st.session_state.doc_name = uploaded_file.name
+                    st.session_state.doc_id = new_doc_id
+                    st.session_state.doc_clauses = clauses
+                    st.session_state.doc_embeddings = clause_embeddings
+                    st.session_state.doc_injection_flags = flags
+                    st.session_state.doc_review_done = False
+                    st.session_state.doc_review_results = []
+                    st.session_state.doc_missing_report = ""
+                    st.success(f"Found {len(clauses)} clauses in your document.")
 
-        st.session_state.doc_name = uploaded_file.name
-        st.session_state.doc_id = new_doc_id
-        st.session_state.doc_clauses = clauses
-        st.session_state.doc_embeddings = clause_embeddings
-        st.session_state.doc_review_done = False
-        st.session_state.doc_review_results = []
-        st.session_state.doc_missing_report = ""
-        st.success(f"Found {len(clauses)} clauses in your document.")
+    render_injection_warning()
 
     if st.session_state.doc_clauses and not st.session_state.doc_review_done:
         if st.button("Run Full Review", type="primary"):
@@ -730,6 +867,138 @@ def render_doc():
 
 
 # ---------------------------------------------------------
+# PAGE: SECURITY DASHBOARD (admin only; every call below is checked again inside security_utils)
+# ---------------------------------------------------------
+def fmt_time(ts):
+    return datetime.fromtimestamp(ts).strftime("%d %b %Y %H:%M:%S")
+
+
+def render_security():
+    st.markdown("# Security dashboard")
+    user = st.session_state.user
+    if not user or not su.is_admin(user["id"]):
+        st.error("Admin access required.")
+        return
+    try:
+        ov = su.admin_overview(user)
+    except PermissionError:
+        st.error("Admin access required.")
+        return
+
+    cols = st.columns(4)
+    cols[0].metric("Accounts", ov["users"])
+    cols[1].metric("Saved documents", ov["documents"])
+    cols[2].metric("Locked accounts", ov["locked_accounts"])
+    cols[3].metric("Injection warnings", ov["injection_flags"])
+
+    tab_audit, tab_locked, tab_integrity = st.tabs(["Audit log", "Locked accounts", "Integrity and anchors"])
+
+    with tab_audit:
+        limit = st.selectbox("Show the latest", [50, 100, 250, 500], key="audit_limit")
+        rows = su.read_audit(user, limit)
+        st.dataframe(
+            [{"#": r["seq"], "When": fmt_time(r["ts"]), "Who": r["who"], "Event": r["event"], "Details": r["detail"]}
+             for r in rows],
+            use_container_width=True, hide_index=True,
+        )
+        st.caption(
+            "Hash-chained: editing or deleting an entry breaks the chain. The log never stores passwords, "
+            "file names or document text. Failed logins are recorded under a keyed pseudonym, not the e-mail."
+        )
+
+    with tab_locked:
+        locked = su.list_locked(user)
+        if not locked:
+            st.info("No account is locked right now.")
+        for item in locked:
+            minutes = max(1, -(-item["seconds_left"] // 60))
+            if item["email"]:
+                c1, c2 = st.columns([3, 1])
+                c1.write(f"{item['email']}  (locked for about {minutes} more minute(s))")
+                if c2.button("Unlock", key=f"unlock_{item['who']}"):
+                    su.unlock_account(user, item["email"])
+                    st.rerun()
+            else:
+                st.write(f"Unknown address (pseudonym {item['who']}), locked for about {minutes} more minute(s).")
+        st.caption(f"{su.MAX_FAILED_LOGINS} wrong passwords lock an address for {su.LOCKOUT_SECONDS // 60} minutes.")
+
+    with tab_integrity:
+        st.write(
+            "Every uploaded document's SHA-256 fingerprint is chained into a ledger, and every security event "
+            "into the audit log. An **anchor** is a signed snapshot of both chain heads. Anything recorded "
+            "before an anchor cannot be rewritten without the anchor check failing. The anchor's fingerprint "
+            "can then be **timestamped on the Bitcoin blockchain** (OpenTimestamps): a public network that "
+            "nobody here controls, so even the owner of this computer cannot backdate or rewrite it."
+        )
+        b1, b2, b3 = st.columns(3)
+        if b1.button("Run integrity checks", use_container_width=True, key="run_checks"):
+            res = su.run_integrity_checks(user)
+            (st.success if res["ledger_ok"] else st.error)(
+                "Document ledger: OK" if res["ledger_ok"] else f"Document ledger BROKEN at entry #{res['ledger_bad_seq']}"
+            )
+            (st.success if res["audit_ok"] else st.error)(
+                "Audit log: OK" if res["audit_ok"] else f"Audit log BROKEN at entry #{res['audit_bad_seq']}"
+            )
+            for a in res["anchors"]:
+                (st.success if a["status"] == "ok" else st.error)(f"Anchor {a['file']}: {a['status']}")
+            if not res["anchors"]:
+                st.info("No anchors yet. Create one.")
+        if b2.button("Create anchor now", use_container_width=True, key="make_anchor", type="primary"):
+            try:
+                a = su.create_anchor(user)
+                st.success(f"Anchor written to data/anchors/{a['file']}")
+                st.code(f"ledger head (entry #{a['ledger_seq']}): {a['ledger_head']}\n"
+                        f"audit head  (entry #{a['audit_seq']}): {a['audit_head']}", language=None)
+            except ValueError as e:
+                st.error(str(e))
+        if b3.button("Timestamp newest anchor on Bitcoin", use_container_width=True, key="stamp_ots"):
+            try:
+                with st.spinner("Contacting the OpenTimestamps calendar servers..."):
+                    res = oa.stamp_newest_anchor(user)
+                if res["ok"]:
+                    st.success(f"Timestamp requested for {res['anchor']} (proof: {res['ots_file']}). "
+                               "It is pending until the Bitcoin transaction is confirmed, usually within 12 hours.")
+                elif res.get("already"):
+                    st.info(res["message"])
+                else:
+                    st.error(res["message"] + " Check the internet connection and try again.")
+                    for cal, err in res["errors"].items():
+                        st.caption(f"{cal}: {err}")
+            except ValueError as e:
+                st.error(str(e))
+
+        anchors = su.list_anchors()
+        if anchors:
+            st.markdown("**Anchors on this server**")
+            st.dataframe(
+                [{"File": a["file"], "Created": fmt_time(a["created_at"]) if a.get("created_at") else "?",
+                  "Ledger entry": a.get("ledger_seq"), "Audit entry": a.get("audit_seq"),
+                  "Bitcoin timestamp": oa.proof_status(su.ANCHOR_DIR / a["file"])["text"]} for a in anchors],
+                use_container_width=True, hide_index=True,
+            )
+            newest = anchors[-1]
+            if not newest.get("unreadable"):
+                st.download_button(
+                    "Download newest anchor", data=json.dumps(newest, indent=2), file_name=newest["file"],
+                    mime="application/json", key="anchor_download",
+                )
+                ots_file = su.ANCHOR_DIR / (newest["file"] + ".ots")
+                if ots_file.exists():
+                    st.download_button(
+                        "Download newest Bitcoin timestamp proof (.ots)", data=ots_file.read_bytes(),
+                        file_name=ots_file.name, mime="application/octet-stream", key="ots_download",
+                    )
+        st.caption(
+            "How it fits together: the ledger and audit log are private hash chains kept here; the Bitcoin "
+            "timestamp is the public blockchain layer that proves an anchor existed at a given time and was "
+            "never changed. Only a 32-byte hash is sent, never a document. After about 12 hours upgrade the "
+            ".ots file with the OpenTimestamps client and verify it at opentimestamps.org (drop the anchor "
+            ".json and the .ots file there). Also keep a copy of data/anchors outside this computer, for "
+            "example in GitHub."
+        )
+
+
+# ---------------------------------------------------------
 # ROUTER
 # ---------------------------------------------------------
 if st.session_state.page == "welcome":
@@ -740,3 +1009,5 @@ elif st.session_state.page == "qa":
     render_qa()
 elif st.session_state.page == "doc":
     render_doc()
+elif st.session_state.page == "security":
+    render_security()
