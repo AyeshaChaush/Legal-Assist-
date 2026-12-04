@@ -121,6 +121,22 @@ including the button "Timestamp newest anchor on Bitcoin".
   final verification use the OpenTimestamps client or website, not this application.
 * No external penetration test has been done; the controls are verified by the project's own automated tests.
 
+## 9. Independent verification against Bitcoin, and the Security & Blockchain Lab (added 2026-12-04)
+
+- **First confirmed proof:** the anchor `anchor_20261203_011701_L4_A4.json` is attested by **Bitcoin block 978556**
+  (confirmed on opentimestamps.org on 2026-12-04; the upgraded 1,203-byte proof is saved as `<anchor>.json.ots`).
+- **How we check it ourselves (`ots_anchor.verify_on_bitcoin`, command `python ots_anchor.py --verify-bitcoin`):**
+  the `.ots` file is a recipe (append bytes, prepend bytes, SHA-256 ...) from the SHA-256 of the anchor file to the
+  Merkle root of a Bitcoin block. We replay that recipe locally and compare the result with the Merkle root a public
+  block explorer reports for the block (only the block height is sent). Equal roots mean the anchor existed no later
+  than that block. Both byte orders of the root are accepted because explorers display it reversed.
+- **What it does not prove:** it proves existence and unchanged content at a time, not who wrote it, and it relies on
+  an explorer for the block's root (cross-check on a second explorer or at opentimestamps.org).
+- **Lab page:** the sidebar entry *Security & Blockchain Lab* (open to guests) shows the algorithms, interactive
+  demos (SHA-256 avalanche, hash-chain tampering including a re-forged chain that only the anchor catches, AES-256-GCM
+  with wrong-user and flipped-bit attacks, scrypt, JWT forgery), the live integrity status, and the Bitcoin
+  verification button. Demos use throw-away keys, never the real ones. `VIVA_SECURITY_QA.md` holds the examiner Q&A and a five-minute demo script.
+
 ## 8. One paragraph for the report
 
 > Confidentiality is provided by AES-256-GCM encryption at rest, scrypt-hashed accounts with login lockout,

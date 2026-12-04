@@ -20,6 +20,7 @@ Life cycle of a proof (this is how OpenTimestamps works, not something we added)
 Command line (from the project folder):
     python ots_anchor.py --stamp     # timestamp the newest anchor
     python ots_anchor.py --status    # show the proof state of every anchor
+    python ots_anchor.py --verify-bitcoin   # replay every proof and compare it with the real Bitcoin block
 
 Honest limits: we do not run our own blockchain nodes. Bitcoin is used as a public notary. Until step 2
 is done a proof is a promise by the calendar server, not yet a confirmed Bitcoin attestation.
@@ -243,13 +244,175 @@ def stamp_newest_anchor(actor=None, *, cli: bool = False, calendars=CALENDARS, t
     return res
 
 
+# ---------------------------------------------------------------------------------------------
+# independent verification against the real Bitcoin chain
+# ---------------------------------------------------------------------------------------------
+# A confirmed proof is a recipe: start with SHA-256(anchor file), apply the listed operations (append / prepend
+# bytes, SHA-256) and you must arrive at the Merkle root of one specific Bitcoin block. We replay the recipe
+# ourselves and then compare the result with the Merkle root that a public block explorer reports for that block.
+# Only the block height is sent over the network.
+EXPLORERS = ("https://blockstream.info/api", "https://mempool.space/api")
+MAX_EXPLORER_RESPONSE = 200 * 1024
+
+
+def _apply_unary(op: int, d: bytes) -> bytes:
+    if op == 0x08:
+        return hashlib.sha256(d).digest()
+    if op == 0x02:
+        return hashlib.sha1(d).digest()
+    if op == 0x03:
+        h = hashlib.new("ripemd160")          # may be missing in some OpenSSL builds: then the branch is skipped
+        h.update(d)
+        return h.digest()
+    if op == 0xF2:
+        return d[::-1]
+    if op == 0xF3:
+        return d.hex().encode()
+    raise ValueError("unsupported operation 0x%02x" % op)
+
+
+def _replay(r: _Reader, digest, out: list, depth: int = 0):
+    """Walks the proof tree like _read_items, but also computes the running digest. digest None = unverifiable branch."""
+    if depth > 256:
+        raise ValueError("proof is nested too deeply")
+    while True:
+        tag = r.byte()
+        more = False
+        if tag == 0xFF:
+            more = True
+            tag = r.byte()
+        if tag == 0x00:
+            kind = r.raw(8)
+            payload = _Reader(r.varbytes())
+            if kind == BITCOIN_TAG:
+                out.append({"type": "bitcoin", "height": payload.varuint(), "digest": digest})
+            elif kind == PENDING_TAG:
+                out.append({"type": "pending", "uri": payload.varbytes(1000).decode("utf-8", "replace"), "digest": digest})
+        elif tag in _UNARY_OPS:
+            nxt = None
+            if digest is not None:
+                try:
+                    nxt = _apply_unary(tag, digest)
+                except ValueError:
+                    nxt = None
+            _replay(r, nxt, out, depth + 1)
+        elif tag in _BINARY_OPS:
+            arg = r.varbytes()
+            nxt = None if digest is None else (digest + arg if tag == 0xF0 else arg + digest)
+            _replay(r, nxt, out, depth + 1)
+        else:
+            raise ValueError("unknown element 0x%02x in proof" % tag)
+        if not more:
+            return
+
+
+def bitcoin_commitments(ots_bytes: bytes) -> list:
+    """
+    Replays a complete .ots proof. Returns one entry per Bitcoin attestation:
+    {'height', 'merkle_root' (hex, byte order of the block header), 'merkle_root_display' (hex, as explorers show it)}.
+    merkle_root is None if the branch used an operation that cannot be replayed here.
+    """
+    r = _Reader(ots_bytes)
+    if r.raw(len(MAGIC)) != MAGIC:
+        raise ValueError("not an OpenTimestamps proof")
+    if r.varuint() != VERSION:
+        raise ValueError("unsupported proof version")
+    if r.byte() != OP_SHA256:
+        raise ValueError("proof does not start with a SHA-256 digest")
+    start = r.raw(32)
+    found = []
+    _replay(r, start, found)
+    if r.pos != len(ots_bytes):
+        raise ValueError("unexpected extra bytes after the proof")
+    out = []
+    for f in found:
+        if f["type"] == "bitcoin":
+            d = f["digest"]
+            out.append({"height": f["height"], "merkle_root": d.hex() if d else None,
+                        "merkle_root_display": d[::-1].hex() if d else None})
+    return out
+
+
+def _http_get(url: str, timeout: int) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "LegalAssistPlus-verify/1.0"})
+    with _urlopen(req, timeout=timeout) as resp:
+        body = resp.read(MAX_EXPLORER_RESPONSE + 1)
+    if len(body) > MAX_EXPLORER_RESPONSE:
+        raise ValueError("answer is unexpectedly large")
+    return body
+
+
+def _is_hex64(x) -> bool:
+    return isinstance(x, str) and len(x) == 64 and all(c in "0123456789abcdefABCDEF" for c in x)
+
+
+def fetch_block(height: int, explorers=EXPLORERS, timeout: int = TIMEOUT_SECONDS) -> dict:
+    """Asks a public block explorer for the block at this height. Returns {'hash','merkle_root','timestamp','source'}."""
+    import json
+    errors = {}
+    for base in explorers:
+        try:
+            block_hash = _http_get("%s/block-height/%d" % (base, int(height)), timeout).decode("ascii", "replace").strip()
+            if not _is_hex64(block_hash):
+                raise ValueError("explorer returned no block hash")
+            info = json.loads(_http_get("%s/block/%s" % (base, block_hash), timeout).decode("utf-8", "replace"))
+            if not _is_hex64(info.get("merkle_root")):
+                raise ValueError("explorer returned no Merkle root")
+            if int(info.get("height", height)) != int(height):
+                raise ValueError("explorer returned a different block height")
+            return {"hash": block_hash, "merkle_root": info["merkle_root"].lower(), "timestamp": info.get("timestamp"),
+                    "source": base}
+        except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as e:
+            errors[base] = str(getattr(e, "reason", None) or e)[:150]
+    raise ConnectionError("; ".join("%s: %s" % kv for kv in errors.items()) or "no explorer answered")
+
+
+def verify_on_bitcoin(anchor_path, explorers=EXPLORERS, timeout: int = TIMEOUT_SECONDS) -> dict:
+    """
+    Full check of one anchor against the Bitcoin chain. state:
+      none | invalid | mismatch (file changed) | pending (no Bitcoin attestation yet) |
+      offline (proof replayed, but no explorer answered) | confirmed (computed root == block's Merkle root) |
+      failed (computed root differs from the block's Merkle root)
+    """
+    anchor_path = Path(anchor_path)
+    status = proof_status(anchor_path)
+    if status["state"] in ("none", "invalid", "mismatch", "pending"):
+        return {"state": status["state"], "text": status["text"]}
+    ots_bytes = _ots_path(anchor_path).read_bytes()
+    try:
+        commits = [c for c in bitcoin_commitments(ots_bytes) if c["merkle_root"]]
+    except ValueError as e:
+        return {"state": "invalid", "text": "proof cannot be replayed (%s)" % e}
+    if not commits:
+        return {"state": "invalid", "text": "the Bitcoin attestation uses an operation that cannot be replayed here"}
+    c = commits[0]
+    res = {"height": c["height"], "computed_root": c["merkle_root_display"], "anchor_sha256": proof_digest_hex(ots_bytes)}
+    try:
+        blk = fetch_block(c["height"], explorers, timeout)
+    except ConnectionError as e:
+        res.update(state="offline", text="proof replayed locally, but no block explorer could be reached (%s)" % e)
+        return res
+    res.update(block_hash=blk["hash"], block_root=blk["merkle_root"], block_time=blk["timestamp"], source=blk["source"])
+    if blk["merkle_root"] in (c["merkle_root_display"], c["merkle_root"]):
+        res.update(state="confirmed", text="the Merkle root rebuilt from our proof equals the Merkle root of Bitcoin block %d" % c["height"])
+    else:
+        res.update(state="failed", text="the Merkle root rebuilt from our proof does NOT equal the block's Merkle root")
+    return res
+
+
+def proof_digest_hex(ots_bytes: bytes) -> str:
+    return read_proof(ots_bytes)["digest"]
+
+
 def _cli(argv) -> int:
     import argparse
     p = argparse.ArgumentParser(description="Timestamp anchors on the Bitcoin blockchain via OpenTimestamps")
     p.add_argument("--stamp", action="store_true", help="timestamp the newest anchor")
     p.add_argument("--status", action="store_true", help="show the proof state of every anchor")
+    p.add_argument("--verify-bitcoin", action="store_true",
+                   help="replay each proof and compare it with the real Bitcoin block (needs internet)")
     args = p.parse_args(argv)
-    if not (args.stamp or args.status):
+    if not (args.stamp or args.status or args.verify_bitcoin):
         print(__doc__)
         return 0
     su.init_db()
@@ -277,6 +440,17 @@ def _cli(argv) -> int:
             print("No anchors yet.")
         for a in anchors:
             print(f"{a['file']}: {proof_status(su.ANCHOR_DIR / a['file'])['text']}")
+    if args.verify_bitcoin:
+        anchors = [a for a in su.list_anchors() if not a.get("unreadable")]
+        if not anchors:
+            print("No anchors yet.")
+        for a in anchors:
+            v = verify_on_bitcoin(su.ANCHOR_DIR / a["file"])
+            print(f"{a['file']}: [{v['state'].upper()}] {v['text']}")
+            if v.get("block_hash"):
+                print(f"    block {v['height']}  hash {v['block_hash']}")
+                print(f"    Merkle root from our proof : {v['computed_root']}")
+                print(f"    Merkle root of the block   : {v['block_root']}")
     return 0
 
 

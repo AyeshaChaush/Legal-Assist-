@@ -33,6 +33,7 @@ import streamlit as st
 import security_utils as su
 import prompt_guard as pg
 import ots_anchor as oa
+import security_showcase as showcase
 
 from analyze_document import (
     extract_text_from_pdf,
@@ -285,6 +286,7 @@ with st.sidebar:
     st.button("Home", use_container_width=True, on_click=go_to, args=("home",))
     st.button("Ask a Legal Question", use_container_width=True, on_click=go_to, args=("qa",))
     st.button("Analyze My Document", use_container_width=True, on_click=go_to, args=("doc",))
+    st.button("Security & Blockchain Lab", use_container_width=True, on_click=go_to, args=("lab",))
 
     st.divider()
     st.markdown("**Jurisdiction**")
@@ -379,6 +381,7 @@ def render_welcome():
     with col2:
         st.markdown("# ⚖️ Legal Assist+")
         st.markdown("##### Making Indian law accessible, one question at a time")
+        st.caption("🔒 AES-256-GCM encryption · scrypt passwords · hash-chained audit log · Bitcoin-anchored integrity")
         st.markdown("<br>", unsafe_allow_html=True)
 
         if st.session_state.user:
@@ -459,6 +462,35 @@ def render_home():
                 "clause, flags risks, and checks what protections might be missing."
             )
             st.button("Upload a Document ->", key="home_doc_btn", on_click=go_to, args=("doc",))
+
+    st.markdown("<br>", unsafe_allow_html=True)
+    with st.container(border=True):
+        st.markdown("### 🔒 Security & Blockchain Lab")
+        st.write(
+            "See exactly how your documents are protected: AES-256-GCM encryption, scrypt password hashing, "
+            "tamper-evident hash chains and a timestamp on the Bitcoin blockchain. Try to tamper with the chain "
+            "yourself, then verify our proof against the real Bitcoin network."
+        )
+        st.button("Open the Lab ->", key="home_lab_btn", on_click=go_to, args=("lab",))
+
+    st.markdown("#### Everything you can do")
+    features = [
+        ("📚 Grounded answers", "Every answer cites the Act and section it came from, plus sampled court judgments."),
+        ("📝 Clause-by-clause risk review", "Each clause of your contract is rated None, Low, Medium or High, with plain-language reasons."),
+        ("🧩 Missing-clause check", "Finds protections a well-drafted agreement should have but yours does not."),
+        ("💬 Follow-up questions", "Ask about your own document and the general law together."),
+        ("📍 State law filter", "Add Maharashtra law (Rent Control, Land Revenue) on top of Central law."),
+        ("🕰️ Knows repealed sections", "Says plainly when a section was repealed and finds the right Act when you name one."),
+        ("🔐 Encrypted vault", "Saved documents are AES-256 encrypted, auto-deleted after 7 days, and erasable any time."),
+        ("📜 Integrity certificates", "Download proof that your document was not changed since upload, verifiable later."),
+        ("🛡️ Hostile-document warning", "Hidden instructions inside an uploaded file are detected and flagged."),
+    ]
+    for row_start in range(0, len(features), 3):
+        for col, (title, text) in zip(st.columns(3), features[row_start:row_start + 3]):
+            with col:
+                with st.container(border=True):
+                    st.markdown("**" + title + "**")
+                    st.caption(text)
 
     st.markdown("<br>", unsafe_allow_html=True)
     st.info(
@@ -1011,3 +1043,8 @@ elif st.session_state.page == "doc":
     render_doc()
 elif st.session_state.page == "security":
     render_security()
+elif st.session_state.page == "lab":
+    showcase.render_showcase(
+        st, go_to=go_to,
+        is_admin=bool(st.session_state.user and su.is_admin(st.session_state.user["id"])),
+    )
