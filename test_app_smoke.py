@@ -102,6 +102,8 @@ class FakeSt:
         if key:
             self.session_state[key] = v
         return v
+    def radio(self, label, options, key=None, **k):
+        return self.selectbox(label, options, key=key)
     def file_uploader(self, label, type=None, key=None, **k): return self.inputs.get(self._key(label, key))
     def chat_input(self, placeholder="", **k): return self.chat.pop(0) if self.chat else None
 

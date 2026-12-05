@@ -239,10 +239,12 @@ assert fake.has("lockout after %d wrong passwords" % su.MAX_FAILED_LOGINS)
 # hash chain buttons (state is kept between runs like st.session_state)
 fake.run(clicks=["lab_t1"])
 assert fake.has("Chain check: FAIL at block 3") and not fake.has("Anchor check: PASS")
+assert fake.has("<span class='tag'>BROKEN</span>") and fake.has("<span class='tag'>VALID</span>")
 fake.run()                                                       # a later run without a click keeps the tampered chain
 assert fake.has("Chain check: FAIL at block 3")
 fake.run(clicks=["lab_t2"])
 assert fake.has("anchor check: FAIL") and fake.has("recomputed every hash")
+assert fake.has("<span class='tag'>HEAD DIFFERS</span>")
 fake.run(clicks=["lab_t0"])
 assert fake.has("Chain check: PASS. Anchor check: PASS.")
 fake.run(lab_sha_a="x", lab_sha_b="x")
@@ -322,6 +324,16 @@ assert "import security_showcase as showcase" in APP_SOURCE
 assert re.search(r'st\.button\("Security & Blockchain Lab".*args=\("lab",\)', APP_SOURCE)
 assert 'elif st.session_state.page == "lab":' in APP_SOURCE and "showcase.render_showcase(" in APP_SOURCE
 assert 'args=("lab",)' in APP_SOURCE and "Everything you can do" in APP_SOURCE
+# polish: shared banner on every page, readable sidebar dropdowns, no Deploy button
+assert APP_SOURCE.count("page_hero(") == 5, "one definition and four pages"      # def + home, ask, document, security
+for title in ("Welcome to Legal Assist+", "Ask a Legal Question", "Analyze My Document", "Security dashboard"):
+    assert re.search(r'page_hero\(\s*"' + re.escape(title) + '"', APP_SOURCE), title
+assert 'section[data-testid="stSidebar"] [data-baseweb="select"] div { background-color: #1a3a5c !important; }' in APP_SOURCE
+assert "-webkit-text-fill-color: #ffffff !important" in APP_SOURCE
+assert 'st.radio(\n        "Filter by state (optional)"' in APP_SOURCE and 'key="language_select"' in APP_SOURCE
+assert "stAppDeployButton" in APP_SOURCE and ".hero h1" in APP_SOURCE
+assert "html.escape(title)" in APP_SOURCE and "html.escape(subtitle)" in APP_SOURCE and "html.escape(b)" in APP_SOURCE
+assert "Edit + recompute all hashes" in sh.viva_markdown()
 md = sh.viva_markdown()
 for q, _ in sh.VIVA_QA:
     assert q in md

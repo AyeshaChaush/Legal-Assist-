@@ -124,6 +124,26 @@ CUSTOM_CSS = """
     .stButton>button[kind="primary"]:hover {
         background-color: #2c5580;
     }
+    /* sidebar dropdowns: dark-blue box with white text, matching the sidebar (the pale text on a white box was unreadable) */
+    section[data-testid="stSidebar"] [data-baseweb="select"],
+    section[data-testid="stSidebar"] [data-baseweb="select"] div { background-color: #1a3a5c !important; }
+    section[data-testid="stSidebar"] [data-baseweb="select"] > div {
+        border: 1px solid #4a78ab !important; border-radius: 8px !important; }
+    section[data-testid="stSidebar"] [data-baseweb="select"] * {
+        color: #ffffff !important; -webkit-text-fill-color: #ffffff !important; opacity: 1 !important; }
+    section[data-testid="stSidebar"] [data-baseweb="select"] svg { fill: #ffffff !important; color: #ffffff !important; }
+    /* a finished product, not a developer preview: no Deploy button, no Streamlit footer */
+    .stAppDeployButton, [data-testid="stAppDeployButton"], .stDeployButton { display: none !important; }
+    footer { visibility: hidden; }
+    /* page banner shared by every page */
+    .hero { background: linear-gradient(135deg, #0b2a55 0%, #1f5fbf 100%); border-radius: 14px;
+            padding: 22px 28px; margin: 0 0 18px 0; }
+    .hero h1 { color: #ffffff !important; margin: 0 0 6px 0 !important; padding: 0 !important; font-size: 2rem !important; }
+    .hero p { color: #dbe7ff !important; margin: 0 !important; font-size: 1.02rem; }
+    .hero .hero-badges span { display: inline-block; background: rgba(255,255,255,.16);
+            border: 1px solid rgba(255,255,255,.35); color: #ffffff; border-radius: 999px;
+            padding: 3px 12px; margin: 12px 8px 0 0; font-size: .82rem; }
+    div[data-testid="stVerticalBlockBorderWrapper"] { border-radius: 12px; }
 </style>
 """
 
@@ -224,6 +244,16 @@ def go_to(page_name):
     st.session_state.page = page_name
 
 
+def page_hero(title, subtitle, badges=()):
+    """Blue banner at the top of a page. All text is escaped."""
+    chips = "".join("<span>" + html.escape(b) + "</span>" for b in badges)
+    st.markdown(
+        "<div class='hero'><h1>" + html.escape(title) + "</h1><p>" + html.escape(subtitle) + "</p>"
+        "<div class='hero-badges'>" + chips + "</div></div>",
+        unsafe_allow_html=True,
+    )
+
+
 def current_doc_qa_history():
     """Follow-up Q&A history, scoped per document name, persisted to disk."""
     if not st.session_state.doc_name:
@@ -290,7 +320,8 @@ with st.sidebar:
 
     st.divider()
     st.markdown("**Jurisdiction**")
-    jurisdiction = st.selectbox(
+    # radio buttons sit directly on the dark sidebar, so the text is always readable
+    jurisdiction = st.radio(
         "Filter by state (optional)",
         ["All India (Central law only)", "Maharashtra"],
         label_visibility="collapsed",
@@ -304,7 +335,7 @@ with st.sidebar:
 
     st.divider()
     st.markdown("**Language**")
-    st.selectbox(
+    st.radio(
         "Choose your language",
         list(SUPPORTED_LANGUAGES.keys()),
         label_visibility="collapsed",
@@ -436,13 +467,13 @@ def render_welcome():
 # PAGE: HOME / DASHBOARD
 # ---------------------------------------------------------
 def render_home():
-    st.markdown("# Welcome to Legal Assist+")
-    st.markdown(
+    page_hero(
+        "Welcome to Legal Assist+",
         "An AI legal assistant grounded in verified Indian law -- the Constitution, "
         "BNS, BNSS, BSA, and other Central and State Acts -- built to explain legal "
-        "information clearly and review your own documents for risks."
+        "information clearly and review your own documents for risks.",
+        ["Cited answers", "Contract review", "Encrypted vault", "Bitcoin-anchored"],
     )
-    st.markdown("<br>", unsafe_allow_html=True)
 
     col1, col2 = st.columns(2)
     with col1:
@@ -503,8 +534,11 @@ def render_home():
 # PAGE: LEGAL Q&A
 # ---------------------------------------------------------
 def render_qa():
-    st.markdown("# Ask a Legal Question")
-    st.caption("Answers are grounded only in verified Indian legal sources, with citations.")
+    page_hero(
+        "Ask a Legal Question",
+        "Answers are grounded only in verified Indian legal sources, with citations.",
+        ["Cited sources", "Refuses to guess", "English / Hindi / Marathi"],
+    )
 
     for entry in st.session_state.qa_history:
         with st.chat_message("user"):
@@ -717,8 +751,11 @@ def render_injection_warning():
 
 
 def render_doc():
-    st.markdown("# Analyze My Document")
-    st.caption("Upload a contract or agreement. Legal Assist+ reviews it clause by clause.")
+    page_hero(
+        "Analyze My Document",
+        "Upload a contract or agreement. Legal Assist+ reviews it clause by clause.",
+        ["Clause-by-clause risk", "Missing-clause check", "AES-256 encrypted"],
+    )
 
     if st.session_state.user:
         st.caption(
@@ -906,7 +943,11 @@ def fmt_time(ts):
 
 
 def render_security():
-    st.markdown("# Security dashboard")
+    page_hero(
+        "Security dashboard",
+        "Audit log, locked accounts and Bitcoin-anchored integrity.",
+        ["Admin only", "Hash-chained audit log"],
+    )
     user = st.session_state.user
     if not user or not su.is_admin(user["id"]):
         st.error("Admin access required.")
